@@ -1,0 +1,16 @@
+[package]
+name = "bench-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless CLI for testing and benchmarking LocalInbox offline LAN/hotspot transfers"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+clap = { version = "4", features = ["derive"] }
+local-inbox-core = { path = "../core" }
+rand.workspace = true
+tempfile = "3"
+tokio.workspace = true
+tracing-subscriber.workspace = true

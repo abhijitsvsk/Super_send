@@ -1,0 +1,35 @@
+[package]
+name = "local-inbox-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust local-only P2P inbox core (iroh QUIC BBR3 + iroh-blobs + SQLite FTS5)"
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+iroh.workspace = true
+iroh-blobs.workspace = true
+iroh-mdns-address-lookup.workspace = true
+mime_guess.workspace = true
+noq-proto.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+url.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+keyring = "3"
+
+[dev-dependencies]
+tempfile = "3"
+tracing-subscriber.workspace = true

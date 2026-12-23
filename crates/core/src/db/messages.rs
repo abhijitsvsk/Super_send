@@ -1,0 +1,429 @@
+use crate::db::Database;
+use crate::error::Result;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentRecord {
+    pub id: String,
+    pub message_id: String,
+    pub blake3_hash: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub local_path: Option<String>,
+    pub thumb_bytes: Option<Vec<u8>>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageRecord {
+    pub id: String,
+    pub peer_id: String,
+    pub sender_id: String,
+    pub seq: u64,
+    pub kind: String,
+    pub body: String,
+    pub reply_to_id: Option<String>,
+    pub extracted_urls: Vec<String>,
+    pub created_at: i64,
+    pub delivery_state: String,
+    pub attachments: Vec<AttachmentRecord>,
+}
+
+#[derive(sqlx::FromRow)]
+struct MessageRow {
+    id: String,
+    peer_id: String,
+    sender_id: String,
+    seq: i64,
+    kind: String,
+    body: String,
+    reply_to_id: Option<String>,
+    extracted_urls: Option<String>,
+    created_at: i64,
+    delivery_state: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct AttachmentRow {
+    id: String,
+    message_id: String,
+    blake3_hash: String,
+    file_name: String,
+    mime_type: String,
+    size_bytes: i64,
+    local_path: Option<String>,
+    thumb_bytes: Option<Vec<u8>>,
+    created_at: i64,
+}
+
+impl From<AttachmentRow> for AttachmentRecord {
+    fn from(r: AttachmentRow) -> Self {
+        Self {
+            id: r.id,
+            message_id: r.message_id,
+            blake3_hash: r.blake3_hash,
+            file_name: r.file_name,
+            mime_type: r.mime_type,
+            size_bytes: r.size_bytes.max(0) as u64,
+            local_path: r.local_path,
+            thumb_bytes: r.thumb_bytes,
+            created_at: r.created_at,
+        }
+    }
+}
+
+/// Extracts `http://` and `https://` URLs from text so the Links tab stays instant.
+pub fn extract_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for token in text.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '"' | '\''));
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            if let Ok(parsed) = Url::parse(trimmed) {
+                let s = parsed.to_string();
+                if !urls.contains(&s) {
+                    urls.push(s);
+                }
+            }
+        }
+    }
+    urls
+}
+
+/// Infers message kind from body and attachments.
+pub fn classify_kind(body: &str, attachments: &[AttachmentRecord]) -> String {
+    if let Some(first) = attachments.first() {
+        let mime = first.mime_type.as_str();
+        if mime.starts_with("image/") {
+            return "image".into();
+        }
+        if mime.starts_with("video/") {
+            return "video".into();
+        }
+        let lower = first.file_name.to_ascii_lowercase();
+        if lower.ends_with(".zip")
+            || lower.ends_with(".7z")
+            || lower.ends_with(".rar")
+            || lower.ends_with(".tar")
+            || lower.ends_with(".tar.gz")
+        {
+            return "archive".into();
+        }
+        return "file".into();
+    }
+    if body.contains("```") {
+        return "code".into();
+    }
+    if !extract_urls(body).is_empty() {
+        return "url".into();
+    }
+    "text".into()
+}
+
+impl Database {
+    /// Atomically allocates the next monotonic `seq` for `msg.sender_id` and inserts
+    /// the message + attachments + FTS5 index inside ONE SQLite transaction.
+    /// Prevents concurrent-send `seq` collisions and silent dropped messages.
+    pub async fn insert_outgoing_message(&self, msg: &mut MessageRecord) -> Result<()> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let (next_seq,): (i64,) = sqlx::query_as(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE sender_id = ?",
+        )
+        .bind(&msg.sender_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        msg.seq = next_seq.max(1) as u64;
+
+        let urls_json = serde_json::to_string(&msg.extracted_urls)?;
+        sqlx::query(
+            "INSERT INTO messages
+             (id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&msg.id)
+        .bind(&msg.peer_id)
+        .bind(&msg.sender_id)
+        .bind(msg.seq as i64)
+        .bind(&msg.kind)
+        .bind(&msg.body)
+        .bind(&msg.reply_to_id)
+        .bind(&urls_json)
+        .bind(msg.created_at)
+        .bind(&msg.delivery_state)
+        .execute(&mut *tx)
+        .await?;
+
+        let mut file_names = Vec::with_capacity(msg.attachments.len());
+        for att in &msg.attachments {
+            sqlx::query(
+                "INSERT INTO attachments
+                 (id, message_id, blake3_hash, file_name, mime_type, size_bytes, local_path, thumb_bytes, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&att.id)
+            .bind(&msg.id)
+            .bind(&att.blake3_hash)
+            .bind(&att.file_name)
+            .bind(&att.mime_type)
+            .bind(att.size_bytes as i64)
+            .bind(&att.local_path)
+            .bind(&att.thumb_bytes)
+            .bind(att.created_at)
+            .execute(&mut *tx)
+            .await?;
+            file_names.push(att.file_name.as_str());
+        }
+
+        let joined_files = file_names.join(" ");
+        let joined_urls = msg.extracted_urls.join(" ");
+        sqlx::query(
+            "INSERT INTO inbox_fts (message_id, body, extracted_urls, file_name)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&msg.id)
+        .bind(&msg.body)
+        .bind(&joined_urls)
+        .bind(&joined_files)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Returns `true` if `peer_id` is a trusted peer and has an outgoing attachment with `blake3_hash`.
+    /// Lets authorized blob pulls survive sender restarts and >24h offline windows.
+    pub async fn is_attachment_authorized_for_peer(
+        &self,
+        peer_id: &str,
+        blake3_hash: &str,
+    ) -> Result<bool> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM attachments a
+             JOIN messages m ON m.id = a.message_id
+             JOIN peers p ON p.node_id = m.peer_id
+             WHERE m.peer_id = ? AND a.blake3_hash = ? AND p.trusted = 1
+             LIMIT 1",
+        )
+        .bind(peer_id)
+        .bind(blake3_hash)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(row.is_some())
+    }
+
+    /// Inserts a message + its attachments + its FTS5 search entry atomically.
+    /// Returns `true` if inserted, `false` if `(sender_id, seq)` already existed (idempotent sync).
+    pub async fn insert_message(&self, msg: &MessageRecord) -> Result<bool> {
+        let mut tx = self.pool().begin().await?;
+        let urls_json = serde_json::to_string(&msg.extracted_urls)?;
+
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO messages
+             (id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&msg.id)
+        .bind(&msg.peer_id)
+        .bind(&msg.sender_id)
+        .bind(msg.seq as i64)
+        .bind(&msg.kind)
+        .bind(&msg.body)
+        .bind(&msg.reply_to_id)
+        .bind(&urls_json)
+        .bind(msg.created_at)
+        .bind(&msg.delivery_state)
+        .execute(&mut *tx)
+        .await?;
+
+        if result.rows_affected() == 0 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+
+        let mut file_names = Vec::with_capacity(msg.attachments.len());
+        for att in &msg.attachments {
+            sqlx::query(
+                "INSERT INTO attachments
+                 (id, message_id, blake3_hash, file_name, mime_type, size_bytes, local_path, thumb_bytes, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&att.id)
+            .bind(&msg.id)
+            .bind(&att.blake3_hash)
+            .bind(&att.file_name)
+            .bind(&att.mime_type)
+            .bind(att.size_bytes as i64)
+            .bind(&att.local_path)
+            .bind(&att.thumb_bytes)
+            .bind(att.created_at)
+            .execute(&mut *tx)
+            .await?;
+            file_names.push(att.file_name.as_str());
+        }
+
+        let joined_files = file_names.join(" ");
+        let joined_urls = msg.extracted_urls.join(" ");
+        sqlx::query(
+            "INSERT INTO inbox_fts (message_id, body, extracted_urls, file_name)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&msg.id)
+        .bind(&msg.body)
+        .bind(&joined_urls)
+        .bind(&joined_files)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn update_delivery_state(&self, message_id: &str, state: &str) -> Result<()> {
+        sqlx::query("UPDATE messages SET delivery_state = ? WHERE id = ?")
+            .bind(state)
+            .bind(message_id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_attachment_local_path(&self, attachment_id: &str, local_path: &str) -> Result<()> {
+        sqlx::query("UPDATE attachments SET local_path = ? WHERE id = ?")
+            .bind(local_path)
+            .bind(attachment_id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// Loads recent messages for a conversation (`peer_id`), optionally filtered by `kind`.
+    pub async fn list_messages(
+        &self,
+        peer_id: &str,
+        kind_filter: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<MessageRecord>> {
+        let rows: Vec<MessageRow> = if let Some(kind) = kind_filter {
+            sqlx::query_as(
+                "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
+                 FROM messages WHERE peer_id = ? AND kind = ?
+                 ORDER BY created_at DESC LIMIT ?",
+            )
+            .bind(peer_id)
+            .bind(kind)
+            .bind(limit)
+            .fetch_all(self.pool())
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
+                 FROM messages WHERE peer_id = ?
+                 ORDER BY created_at DESC LIMIT ?",
+            )
+            .bind(peer_id)
+            .bind(limit)
+            .fetch_all(self.pool())
+            .await?
+        };
+        let mut msgs = self.hydrate_messages(rows).await?;
+        msgs.reverse(); // Chronological order for chat timeline
+        Ok(msgs)
+    }
+
+    /// Returns all outgoing messages for `sender_id` addressed to `peer_id` with `seq > since_seq`
+    /// so offline devices catch up seamlessly on reconnect.
+    pub async fn messages_since_seq(
+        &self,
+        sender_id: &str,
+        peer_id: &str,
+        since_seq: u64,
+    ) -> Result<Vec<MessageRecord>> {
+        let rows: Vec<MessageRow> = sqlx::query_as(
+            "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
+             FROM messages WHERE sender_id = ? AND peer_id = ? AND seq > ?
+             ORDER BY seq ASC",
+        )
+        .bind(sender_id)
+        .bind(peer_id)
+        .bind(since_seq as i64)
+        .fetch_all(self.pool())
+        .await?;
+        self.hydrate_messages(rows).await
+    }
+
+    /// Instant full-text search across message text, URLs, code snippets, and filenames.
+    pub async fn search_messages(&self, query: &str, limit: i64) -> Result<Vec<MessageRecord>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(vec![]);
+        }
+        // Escape FTS5 syntax chars by wrapping terms in double quotes for safe prefix match.
+        let safe_query = trimmed
+            .split_whitespace()
+            .map(|tok| format!("\"{}\"*", tok.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let rows: Vec<MessageRow> = sqlx::query_as(
+            "SELECT m.id, m.peer_id, m.sender_id, m.seq, m.kind, m.body, m.reply_to_id, m.extracted_urls, m.created_at, m.delivery_state
+             FROM inbox_fts f
+             JOIN messages m ON m.id = f.message_id
+             WHERE inbox_fts MATCH ?
+             ORDER BY m.created_at DESC
+             LIMIT ?",
+        )
+        .bind(safe_query)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?;
+        self.hydrate_messages(rows).await
+    }
+
+    pub async fn delete_message(&self, message_id: &str) -> Result<()> {
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("DELETE FROM inbox_fts WHERE message_id = ?")
+            .bind(message_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM messages WHERE id = ?")
+            .bind(message_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn hydrate_messages(&self, rows: Vec<MessageRow>) -> Result<Vec<MessageRecord>> {
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let atts: Vec<AttachmentRow> = sqlx::query_as(
+                "SELECT id, message_id, blake3_hash, file_name, mime_type, size_bytes, local_path, thumb_bytes, created_at
+                 FROM attachments WHERE message_id = ? ORDER BY created_at ASC",
+            )
+            .bind(&r.id)
+            .fetch_all(self.pool())
+            .await?;
+            let extracted_urls = r
+                .extracted_urls
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<Vec<String>>(j).ok())
+                .unwrap_or_default();
+            out.push(MessageRecord {
+                id: r.id,
+                peer_id: r.peer_id,
+                sender_id: r.sender_id,
+                seq: r.seq.max(0) as u64,
+                kind: r.kind,
+                body: r.body,
+                reply_to_id: r.reply_to_id,
+                extracted_urls,
+                created_at: r.created_at,
+                delivery_state: r.delivery_state,
+                attachments: atts.into_iter().map(Into::into).collect(),
+            });
+        }
+        Ok(out)
+    }
+}

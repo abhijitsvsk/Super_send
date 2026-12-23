@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Super Send (Test UI)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 780px; margin: 16px auto; padding: 0 12px; background: #f6f7f9; color: #111; }
+    section { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+    h2 { margin: 0 0 8px; font-size: 15px; }
+    input, button, select { padding: 6px 10px; font-size: 14px; }
+    input[type="text"] { width: 100%; box-sizing: border-box; margin: 4px 0; }
+    button { cursor: pointer; margin-right: 6px; margin-top: 4px; }
+    .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    pre { background: #f0f2f5; padding: 8px; border-radius: 6px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+    #timeline { max-height: 280px; overflow-y: auto; border: 1px solid #eee; padding: 8px; }
+    .msg { padding: 6px 8px; border-bottom: 1px solid #f0f0f0; font-size: 13px; }
+    .meta { color: #666; font-size: 11px; }
+  </style>
+</head>
+<body>
+  <h1 style="font-size:18px;">Super Send — Minimal Test UI</h1>
+
+  <section>
+    <h2>1. This Device (1-Time Pairing)</h2>
+    <div id="status" class="meta">Starting engine...</div>
+    <div class="row">
+      <button id="btnTicket">Show Pairing Ticket</button>
+      <button id="btnCopyTicket" style="display:none;">Copy Ticket</button>
+      <button id="btnRefresh">Refresh Peers &amp; History</button>
+    </div>
+    <pre id="ticketOut" style="display:none;"></pre>
+    <input id="ticketIn" type="text" placeholder="Paste other device's localinbox://pair/... ticket" />
+    <button id="btnPair">Pair Device (1-time)</button>
+    <div id="pairOut" class="meta"></div>
+  </section>
+
+  <section>
+    <h2>2. Active Peer &amp; Send</h2>
+    <select id="peerSelect"></select>
+    <input id="msgIn" type="text" placeholder="Type a message, link, or note..." />
+    <div class="row">
+      <button id="btnSendText">Send Text / Link</button>
+      <input id="filePathIn" type="text" placeholder="Full file path (e.g. C:\path\to\file.zip)" style="flex:1;" />
+      <button id="btnSendFile">Send File</button>
+      <button id="btnSync">Sync Missed</button>
+      <button id="btnCheckShares">Check Shared Items</button>
+    </div>
+    <div id="sharesOut" class="meta"></div>
+    <div id="progressOut" class="meta"></div>
+  </section>
+
+  <section>
+    <h2>3. Search &amp; Saved History (SQLite FTS5)</h2>
+    <div class="row">
+      <input id="searchIn" type="text" placeholder="Search messages, URLs, filenames..." style="flex:1;" />
+      <button id="btnSearch">Search</button>
+      <button id="btnClearSearch">Clear</button>
+    </div>
+    <div id="timeline"></div>
+  </section>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const tauriCore = window.__TAURI__ && window.__TAURI__.core;
+    const tauriEvent = window.__TAURI__ && window.__TAURI__.event;
+    const invoke = tauriCore ? tauriCore.invoke : async () => { throw new Error('Tauri IPC bridge unavailable'); };
+    const listen = tauriEvent ? tauriEvent.listen : async () => {};
+
+    async function refreshPeers() {
+      const peers = await invoke('list_peers');
+      const sel = $('peerSelect');
+      const prev = sel.value;
+      sel.innerHTML = '<option value="self">Saved Notes (Local)</option>';
+      for (const p of peers) {
+        const opt = document.createElement('option');
+        opt.value = p.node_id;
+        opt.textContent = `${p.display_name} (${p.device_kind})`;
+        sel.appendChild(opt);
+      }
+      if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+      else if (peers.length > 0) sel.value = peers[0].node_id;
+    }
+
+    async function refreshMessages() {
+      const peerId = $('peerSelect').value || 'self';
+      const msgs = await invoke('list_messages', { peerId, limit: 100 });
+      renderMessages(msgs);
+    }
+
+    function renderMessages(msgs) {
+      const box = $('timeline');
+      box.textContent = '';
+      for (const m of msgs) {
+        const div = document.createElement('div');
+        div.className = 'msg';
+
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+        meta.textContent = `${m.kind} · seq=${m.seq} · ${m.delivery_state} · ${new Date(m.created_at).toLocaleString()}`;
+        div.appendChild(meta);
+
+        const body = document.createElement('div');
+        body.textContent = m.body || '';
+        div.appendChild(body);
+
+        for (const a of (m.attachments || [])) {
+          const attDiv = document.createElement('div');
+          const sizeMiB = (a.size_bytes / (1024 * 1024)).toFixed(2);
+          attDiv.textContent = `📎 ${a.file_name} (${sizeMiB} MiB) ${a.local_path ? '→ ' + a.local_path : '[pending]'}`;
+          if (!a.local_path) {
+            const btn = document.createElement('button');
+            btn.textContent = 'Download';
+            btn.onclick = async () => {
+              try {
+                await invoke('download_attachment', { peerId: m.peer_id, attachment: a });
+                await refreshMessages();
+              } catch (e) {
+                $('progressOut').textContent = 'Download error: ' + e;
+              }
+            };
+            attDiv.appendChild(btn);
+          }
+          div.appendChild(attDiv);
+        }
+        box.appendChild(div);
+      }
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function checkPendingShares() {
+      try {
+        const items = await invoke('take_pending_shares');
+        if (!items || items.length === 0) return;
+        const box = $('sharesOut');
+        for (const item of items) {
+          const row = document.createElement('div');
+          if (item.kind === 'text' && item.text) {
+            row.textContent = `Shared text: ${item.text.slice(0, 120)} `;
+            const btn = document.createElement('button');
+            btn.textContent = 'Use';
+            btn.onclick = () => { $('msgIn').value = item.text; };
+            row.appendChild(btn);
+          } else if (item.kind === 'file' && item.path) {
+            row.textContent = `Shared file: ${item.fileName || item.path} `;
+            const btn = document.createElement('button');
+            btn.textContent = 'Use';
+            btn.onclick = () => { $('filePathIn').value = item.path; };
+            row.appendChild(btn);
+          }
+          box.appendChild(row);
+        }
+      } catch (e) {
+        $('progressOut').textContent = 'Share check error: ' + e;
+      }
+    }
+
+    $('btnTicket').onclick = async () => {
+      try {
+        const t = await invoke('get_pairing_ticket');
+        $('ticketOut').style.display = 'block';
+        $('ticketOut').textContent = t;
+        $('btnCopyTicket').style.display = 'inline-block';
+      } catch (e) {
+        $('pairOut').textContent = 'Ticket error: ' + e;
+      }
+    };
+
+    $('btnCopyTicket').onclick = async () => {
+      try {
+        await navigator.clipboard.writeText($('ticketOut').textContent || '');
+        $('pairOut').textContent = 'Pairing ticket copied!';
+      } catch (e) {
+        $('pairOut').textContent = 'Copy manually from the box above.';
+      }
+    };
+
+    $('btnPair').onclick = async () => {
+      try {
+        const res = await invoke('pair_with_ticket', { ticket: $('ticketIn').value });
+        $('pairOut').textContent = `Paired! ${res.peer.display_name} | SAS: ${res.sas}`;
+        await refreshPeers();
+        await refreshMessages();
+      } catch (e) {
+        $('pairOut').textContent = 'Pair error: ' + e;
+      }
+    };
+
+    $('btnSendText').onclick = async () => {
+      try {
+        const text = $('msgIn').value.trim();
+        if (!text) return;
+        await invoke('send_text', { peerId: $('peerSelect').value, body: text });
+        $('msgIn').value = '';
+        await refreshMessages();
+      } catch (e) {
+        $('progressOut').textContent = 'Send error: ' + e;
+      }
+    };
+
+    $('btnSendFile').onclick = async () => {
+      try {
+        const path = $('filePathIn').value.trim();
+        if (!path) return;
+        await invoke('send_file', { peerId: $('peerSelect').value, filePath: path, caption: '' });
+        $('filePathIn').value = '';
+        await refreshMessages();
+      } catch (e) {
+        $('progressOut').textContent = 'Send file error: ' + e;
+      }
+    };
+
+    $('btnSync').onclick = async () => {
+      try {
+        const peerId = $('peerSelect').value;
+        if (peerId === 'self') return;
+        await invoke('sync_peer', { peerId });
+        await refreshMessages();
+      } catch (e) {
+        $('progressOut').textContent = 'Sync error: ' + e;
+      }
+    };
+
+    $('btnSearch').onclick = async () => {
+      try {
+        const msgs = await invoke('search_messages', { query: $('searchIn').value });
+        renderMessages(msgs);
+      } catch (e) {
+        $('progressOut').textContent = 'Search error: ' + e;
+      }
+    };
+
+    $('btnClearSearch').onclick = async () => {
+      try {
+        $('searchIn').value = '';
+        await refreshMessages();
+      } catch (e) {
+        $('progressOut').textContent = 'Refresh error: ' + e;
+      }
+    };
+
+    $('btnCheckShares').onclick = checkPendingShares;
+    $('btnRefresh').onclick = async () => { await refreshPeers(); await refreshMessages(); await checkPendingShares(); };
+    $('peerSelect').onchange = refreshMessages;
+    window.addEventListener('localinbox-share', checkPendingShares);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') checkPendingShares();
+    });
+
+    (async () => {
+      try {
+        if (!window.__TAURI__ || !window.__TAURI__.core) {
+          throw new Error('Tauri IPC bridge missing (window.__TAURI__)');
+        }
+        const info = await invoke('device_info');
+        $('status').textContent = `Node: ${info.node_id.slice(0,16)}... | Gateways: ${(info.gateways || []).join(', ') || 'none'} | Local-only (RelayMode::Disabled, BBR3)`;
+        await refreshPeers();
+        await refreshMessages();
+        await checkPendingShares();
+        await listen('inbox-event', async (ev) => {
+          const p = ev.payload;
+          if (p.event === 'transfer_progress') {
+            if (p.direction === 'send' || !p.total_bytes) {
+              $('progressOut').textContent = `${p.phase}...`;
+            } else {
+              const mbps = ((p.speed_bps * 8) / 1e6).toFixed(1);
+              const pct = ((p.bytes_done * 100) / p.total_bytes).toFixed(1);
+              $('progressOut').textContent = `${p.phase}: ${pct}% (${mbps} Mbps)`;
+            }
+          } else if (p.event === 'transfer_completed') {
+            if (p.local_path) {
+              $('progressOut').textContent = `Done in ${p.elapsed_ms} ms (${p.avg_mbps.toFixed(1)} Mbps) -> ${p.local_path}`;
+              await refreshMessages();
+            } else {
+              $('progressOut').textContent = `Sent in ${p.elapsed_ms} ms`;
+            }
+          } else if (p.event === 'transfer_failed') {
+            $('progressOut').textContent = `Transfer failed: ${p.error}`;
+          } else if (p.event === 'message_received' || p.event === 'peer_paired') {
+            await refreshPeers();
+            await refreshMessages();
+          }
+        });
+      } catch (e) {
+        $('status').textContent = 'Startup error: ' + e;
+      }
+    })();
+  </script>
+</body>
+</html>

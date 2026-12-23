@@ -1,0 +1,1433 @@
+use crate::config::CoreConfig;
+use crate::db::messages::{classify_kind, extract_urls, AttachmentRecord, MessageRecord};
+use crate::db::peers::PeerRecord;
+use crate::db::transfers::TransferRecord;
+use crate::db::Database;
+use crate::error::{InboxError, Result};
+use crate::net::blob_access::BlobAccessController;
+use crate::net::endpoint::bind_local_only_endpoint;
+use crate::net::hotspot::is_local_ip;
+use crate::net::pairing::{derive_sas_code, PairingTicket};
+use crate::net::sync_proto::{read_frame, write_frame, AttachmentMeta, SyncFrame, SYNC_ALPN};
+use crate::security::keys::{load_or_create_file_key, load_or_create_secret_key};
+use crate::security::sanitize::{sanitize_file_name, unique_destination_path};
+use crate::transfer::progress::{InboxEvent, ProgressSampler};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use chrono::Utc;
+use futures_util::StreamExt;
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::endpoint::Connection;
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
+use iroh_blobs::api::blobs::{AddPathOptions, ExportMode, ExportOptions, ImportMode};
+use iroh_blobs::api::downloader::DownloadProgressItem;
+use iroh_blobs::store::fs::FsStore;
+use iroh_blobs::{BlobFormat, Hash};
+use iroh_mdns_address_lookup::MdnsAddressLookup;
+use std::collections::HashMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::sync::broadcast;
+use ulid::Ulid;
+
+fn sanitize_kind(raw: &str) -> String {
+    match raw {
+        "text" | "url" | "code" | "file" | "image" | "video" | "archive" => raw.to_string(),
+        _ => "text".to_string(),
+    }
+}
+
+/// Shared handle powering the headless CLI, Windows/Fedora desktop app, and Android app.
+#[derive(Clone)]
+pub struct InboxService {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    config: CoreConfig,
+    db: Database,
+    endpoint: Endpoint,
+    _router: Router,
+    store: FsStore,
+    blob_access: BlobAccessController,
+    memory_lookup: MemoryLookup,
+    _mdns: Option<MdnsAddressLookup>,
+    events: broadcast::Sender<InboxEvent>,
+    /// Authoritative non-lossy count of currently active send/receive transfers.
+    active_transfer_count: Arc<AtomicUsize>,
+    /// Single-use active pairing nonces -> unix expiry seconds.
+    /// Prevents unsolicited LAN devices from auto-trusting themselves.
+    active_pairing_nonces: Arc<Mutex<HashMap<String, i64>>>,
+}
+
+impl InboxService {
+    /// Starts the local-only inbox engine (uses OS keyring on desktop).
+    pub async fn start(config: CoreConfig) -> Result<Self> {
+        let (key, _from_keyring) = load_or_create_secret_key(&config.key_fallback_path())?;
+        Self::start_with_key(config, key).await
+    }
+
+    /// Starts with an explicit file key (ideal for multi-node tests & `bench-cli`).
+    pub async fn start_with_file_key(config: CoreConfig, key_path: &Path) -> Result<Self> {
+        let key = load_or_create_file_key(key_path)?;
+        Self::start_with_key(config, key).await
+    }
+
+    pub async fn start_with_key(config: CoreConfig, secret_key: SecretKey) -> Result<Self> {
+        fs::create_dir_all(&config.data_dir)?;
+        fs::create_dir_all(&config.download_dir)?;
+
+        let db = Database::open(&config.db_path()).await?;
+        let store = FsStore::load(config.blob_store_dir())
+            .await
+            .map_err(|e| InboxError::Transfer(format!("failed to load FsStore: {e}")))?;
+        let blob_access = BlobAccessController::default();
+
+        let (endpoint, memory_lookup, mdns) = bind_local_only_endpoint(
+            secret_key,
+            config.congestion_mode,
+            config.enable_mdns,
+            config.listen_port,
+        )
+        .await?;
+
+        // Seed MemoryLookup with all previously paired peers' cached local/hotspot addresses.
+        if let Ok(peers) = db.list_trusted_peers().await {
+            for peer in peers {
+                if let Ok(id) = EndpointId::from_str(&peer.node_id) {
+                    if !peer.last_addrs.is_empty() {
+                        memory_lookup.add_endpoint_info(EndpointAddr::from_parts(
+                            id,
+                            peer.last_addrs.iter().copied().map(TransportAddr::Ip),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let (events, _) = broadcast::channel(256);
+        let active_transfer_count = Arc::new(AtomicUsize::new(0));
+        let active_pairing_nonces = Arc::new(Mutex::new(HashMap::new()));
+
+        let sync_handler = SyncProtocolHandler {
+            config: config.clone(),
+            db: db.clone(),
+            endpoint: endpoint.clone(),
+            store: store.clone(),
+            blob_access: blob_access.clone(),
+            memory_lookup: memory_lookup.clone(),
+            events: events.clone(),
+            active_transfer_count: active_transfer_count.clone(),
+            active_pairing_nonces: active_pairing_nonces.clone(),
+        };
+
+        let blobs_proto = AuthorizedBlobsHandler {
+            store: store.clone(),
+            db: db.clone(),
+            blob_access: blob_access.clone(),
+            events: events.clone(),
+            active_transfer_count: active_transfer_count.clone(),
+        };
+
+        let router = Router::builder(endpoint.clone())
+            .accept(SYNC_ALPN, sync_handler)
+            .accept(iroh_blobs::ALPN, blobs_proto)
+            .spawn();
+
+        Ok(Self {
+            inner: Arc::new(Inner {
+                config,
+                db,
+                endpoint,
+                _router: router,
+                store,
+                blob_access,
+                memory_lookup,
+                _mdns: mdns,
+                events,
+                active_transfer_count,
+                active_pairing_nonces,
+            }),
+        })
+    }
+
+    pub fn node_id(&self) -> EndpointId {
+        self.inner.endpoint.id()
+    }
+
+    pub fn db(&self) -> &Database {
+        &self.inner.db
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<InboxEvent> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn active_transfer_count(&self) -> usize {
+        self.inner.active_transfer_count.load(Ordering::SeqCst)
+    }
+
+    pub fn config(&self) -> &CoreConfig {
+        &self.inner.config
+    }
+
+    /// Returns current direct local/hotspot socket addresses for QR pairing.
+    pub fn local_addrs(&self) -> Vec<SocketAddr> {
+        let addrs: Vec<SocketAddr> = self
+            .inner
+            .endpoint
+            .addr()
+            .addrs
+            .into_iter()
+            .filter_map(|a| match a {
+                TransportAddr::Ip(sa) if is_local_ip(&sa.ip()) => Some(sa),
+                _ => None,
+            })
+            .collect();
+        if !addrs.is_empty() {
+            return addrs;
+        }
+        self.inner
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .map(|sa| {
+                if sa.ip().is_unspecified() {
+                    SocketAddr::new(
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        sa.port(),
+                    )
+                } else {
+                    sa
+                }
+            })
+            .collect()
+    }
+
+    /// Creates a QR-encodable one-time pairing ticket and opens a single-use
+    /// pairing window for its nonce (expires automatically after `PAIRING_TTL_SECONDS`).
+    pub fn create_pairing_ticket(&self) -> Result<(PairingTicket, String)> {
+        let ticket = PairingTicket::create(
+            self.node_id(),
+            self.inner.config.display_name.clone(),
+            self.inner.config.device_kind.as_str(),
+            self.local_addrs(),
+        );
+        {
+            let now = Utc::now().timestamp();
+            let mut map = self
+                .inner
+                .active_pairing_nonces
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, exp| *exp > now);
+            map.insert(ticket.nonce_hex.clone(), ticket.expires_at);
+        }
+        let encoded = ticket.encode()?;
+        Ok((ticket, encoded))
+    }
+
+    /// Pairs permanently (one-time) with another device using its pairing ticket.
+    /// Returns `(PeerRecord, 6-digit SAS code)`.
+    pub async fn pair_with_ticket(&self, encoded_ticket: &str) -> Result<(PeerRecord, String)> {
+        let ticket = PairingTicket::decode(encoded_ticket)?;
+        let remote_id = ticket.endpoint_id()?;
+        let remote_addr = ticket.endpoint_addr()?;
+        self.inner.memory_lookup.add_endpoint_info(remote_addr.clone());
+        let nonce = ticket.nonce()?;
+        let local_sas = derive_sas_code(self.node_id(), remote_id, &nonce);
+
+        let conn = self
+            .inner
+            .endpoint
+            .connect(remote_addr, SYNC_ALPN)
+            .await
+            .map_err(|e| InboxError::Network(format!("pair connect failed: {e}")))?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| InboxError::Network(e.to_string()))?;
+
+        write_frame(
+            &mut send,
+            &SyncFrame::PairRequest {
+                device_name: self.inner.config.display_name.clone(),
+                device_kind: self.inner.config.device_kind.as_str().to_string(),
+                nonce_hex: ticket.nonce_hex.clone(),
+                direct_addrs: self.local_addrs(),
+            },
+        )
+        .await?;
+        send.finish().map_err(|e| InboxError::Network(e.to_string()))?;
+
+        let resp = read_frame(&mut recv)
+            .await?
+            .ok_or_else(|| InboxError::Pairing("peer closed stream without response".into()))?;
+
+        match resp {
+            SyncFrame::PairResponse {
+                device_name,
+                device_kind,
+                sas_code,
+                accepted,
+            } => {
+                if !accepted {
+                    return Err(InboxError::Pairing("peer rejected pairing".into()));
+                }
+                if sas_code != local_sas {
+                    return Err(InboxError::Pairing("SAS mismatch — aborting pairing".into()));
+                }
+                let peer = self
+                    .inner
+                    .db
+                    .upsert_paired_peer(
+                        &remote_id.to_string(),
+                        &device_name,
+                        &device_kind,
+                        &ticket.direct_addrs,
+                    )
+                    .await?;
+                let _ = self.inner.events.send(InboxEvent::PeerPaired {
+                    node_id: peer.node_id.clone(),
+                    display_name: peer.display_name.clone(),
+                });
+                Ok((peer, local_sas))
+            }
+            SyncFrame::Error { reason } => Err(InboxError::Pairing(reason)),
+            other => Err(InboxError::Pairing(format!("unexpected pair frame: {other:?}"))),
+        }
+    }
+
+    /// Saves a text/link/code message locally first (instant WhatsApp-style UX),
+    /// then pushes it to the paired peer if reachable.
+    pub async fn send_text_message(
+        &self,
+        peer_id: &str,
+        body: impl Into<String>,
+        reply_to_id: Option<String>,
+    ) -> Result<MessageRecord> {
+        let body = body.into();
+        let sender_id = self.node_id().to_string();
+        let urls = extract_urls(&body);
+        let kind = classify_kind(&body, &[]);
+        let now = Utc::now().timestamp_millis();
+
+        let mut msg = MessageRecord {
+            id: Ulid::new().to_string(),
+            peer_id: peer_id.to_string(),
+            sender_id,
+            seq: 0, // Assigned atomically inside SQLite transaction
+            kind,
+            body,
+            reply_to_id,
+            extracted_urls: urls,
+            created_at: now,
+            delivery_state: if peer_id == "self" {
+                "delivered".into()
+            } else {
+                "queued".into()
+            },
+            attachments: vec![],
+        };
+
+        self.inner.db.insert_outgoing_message(&mut msg).await?;
+
+        if peer_id != "self" {
+            let svc = self.clone();
+            let msg_clone = msg.clone();
+            tokio::spawn(async move {
+                if let Err(err) = svc.push_message_to_peer(&msg_clone).await {
+                    tracing::warn!(%err, msg_id = %msg_clone.id, "peer offline; message stays queued for sync");
+                }
+            });
+        }
+
+        Ok(msg)
+    }
+
+    /// Imports a local file in place (`ImportMode::TryReference` — zero duplicate copy!),
+    /// records the message in SQLite, authorizes the paired peer to pull its BLAKE3 hash,
+    /// and notifies the peer over `local-inbox/sync/1`.
+    pub async fn send_file_message(
+        &self,
+        peer_id: &str,
+        file_path: &Path,
+        caption: impl Into<String>,
+    ) -> Result<MessageRecord> {
+        let meta = fs::metadata(file_path)?;
+        if !meta.is_file() {
+            return Err(InboxError::InvalidPath(format!(
+                "not a regular file: {}",
+                file_path.display()
+            )));
+        }
+        let file_name = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| InboxError::InvalidPath("invalid UTF-8 filename".into()))?
+            .to_string();
+        let mime_type = mime_guess::from_path(file_path)
+            .first_or_octet_stream()
+            .to_string();
+        let size_bytes = meta.len();
+
+        let abs_path = fs::canonicalize(file_path)?;
+        let add_tag = self
+            .inner
+            .store
+            .blobs()
+            .add_path_with_opts(AddPathOptions {
+                path: abs_path.clone(),
+                format: BlobFormat::Raw,
+                mode: ImportMode::TryReference,
+            })
+            .await
+            .map_err(|e| InboxError::Transfer(format!("add_path failed: {e}")))?;
+
+        let hash = add_tag.hash;
+        let hash_hex = hash.to_string();
+
+        if peer_id != "self" {
+            let remote_id = EndpointId::from_str(peer_id)
+                .map_err(|e| InboxError::InvalidPath(format!("invalid peer id: {e}")))?;
+            if !self.inner.db.is_peer_trusted(peer_id).await? {
+                return Err(InboxError::UntrustedPeer(peer_id.to_string()));
+            }
+            self.inner.blob_access.authorize_peer(remote_id, hash);
+        }
+
+        let msg_id = Ulid::new().to_string();
+        let att_id = Ulid::new().to_string();
+        let now = Utc::now().timestamp_millis();
+        let att = AttachmentRecord {
+            id: att_id.clone(),
+            message_id: msg_id.clone(),
+            blake3_hash: hash_hex.clone(),
+            file_name,
+            mime_type,
+            size_bytes,
+            local_path: Some(abs_path.to_string_lossy().to_string()),
+            thumb_bytes: None,
+            created_at: now,
+        };
+
+        let body = caption.into();
+        let sender_id = self.node_id().to_string();
+        let urls = extract_urls(&body);
+        let kind = classify_kind(&body, std::slice::from_ref(&att));
+
+        let mut msg = MessageRecord {
+            id: msg_id,
+            peer_id: peer_id.to_string(),
+            sender_id,
+            seq: 0, // Assigned atomically inside SQLite transaction
+            kind,
+            body,
+            reply_to_id: None,
+            extracted_urls: urls,
+            created_at: now,
+            delivery_state: if peer_id == "self" {
+                "delivered".into()
+            } else {
+                "queued".into()
+            },
+            attachments: vec![att],
+        };
+
+        self.inner.db.insert_outgoing_message(&mut msg).await?;
+
+        self.inner
+            .db
+            .upsert_transfer(&TransferRecord {
+                id: Ulid::new().to_string(),
+                attachment_id: att_id,
+                direction: "send".into(),
+                peer_id: peer_id.to_string(),
+                blake3_hash: hash_hex,
+                state: "active".into(),
+                bytes_done: size_bytes,
+                total_bytes: size_bytes,
+                last_error: None,
+                updated_at: now,
+            })
+            .await?;
+
+        if peer_id != "self" {
+            self.push_message_to_peer(&msg).await?;
+        }
+
+        Ok(msg)
+    }
+
+    /// Requests any missed messages from a paired peer since our last `last_sync_seq`.
+    pub async fn sync_with_peer(&self, peer_id: &str) -> Result<()> {
+        let peer = self
+            .inner
+            .db
+            .get_peer(peer_id)
+            .await?
+            .ok_or_else(|| InboxError::NotFound(format!("peer {peer_id}")))?;
+        let addr = self.build_endpoint_addr(&peer)?;
+
+        let conn = self
+            .inner
+            .endpoint
+            .connect(addr, SYNC_ALPN)
+            .await
+            .map_err(|e| InboxError::Network(format!("sync connect failed: {e}")))?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| InboxError::Network(e.to_string()))?;
+
+        write_frame(
+            &mut send,
+            &SyncFrame::CursorSyncRequest {
+                since_seq: peer.last_sync_seq,
+            },
+        )
+        .await?;
+        send.finish().map_err(|e| InboxError::Network(e.to_string()))?;
+
+        while let Some(frame) = read_frame(&mut recv).await? {
+            if let SyncFrame::Message { .. } = frame {
+                self.handle_incoming_message(peer_id, frame).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn push_message_to_peer(&self, msg: &MessageRecord) -> Result<()> {
+        let peer = self
+            .inner
+            .db
+            .get_peer(&msg.peer_id)
+            .await?
+            .ok_or_else(|| InboxError::NotFound(format!("peer {}", msg.peer_id)))?;
+        if !peer.trusted {
+            return Err(InboxError::UntrustedPeer(msg.peer_id.clone()));
+        }
+        let addr = self.build_endpoint_addr(&peer)?;
+
+        let conn = self
+            .inner
+            .endpoint
+            .connect(addr, SYNC_ALPN)
+            .await
+            .map_err(|e| InboxError::Network(format!("message connect failed: {e}")))?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| InboxError::Network(e.to_string()))?;
+
+        let attachments = msg
+            .attachments
+            .iter()
+            .map(|a| AttachmentMeta {
+                id: a.id.clone(),
+                blake3_hash: a.blake3_hash.clone(),
+                file_name: a.file_name.clone(),
+                mime_type: a.mime_type.clone(),
+                size_bytes: a.size_bytes,
+                thumb_base64: a.thumb_bytes.as_ref().map(|b| BASE64.encode(b)),
+            })
+            .collect();
+
+        write_frame(
+            &mut send,
+            &SyncFrame::Message {
+                id: msg.id.clone(),
+                seq: msg.seq,
+                kind: msg.kind.clone(),
+                body: msg.body.clone(),
+                reply_to_id: msg.reply_to_id.clone(),
+                created_at: msg.created_at,
+                attachments,
+            },
+        )
+        .await?;
+        send.finish().map_err(|e| InboxError::Network(e.to_string()))?;
+
+        if let Some(SyncFrame::DeliveryAck { message_id, .. }) = read_frame(&mut recv).await? {
+            self.inner
+                .db
+                .update_delivery_state(&message_id, "delivered")
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_incoming_message(&self, peer_id: &str, frame: SyncFrame) -> Result<()> {
+        let SyncFrame::Message {
+            id,
+            seq,
+            kind,
+            body,
+            reply_to_id,
+            created_at,
+            attachments,
+        } = frame
+        else {
+            return Ok(());
+        };
+
+        let safe_kind = sanitize_kind(&kind);
+        let atts: Vec<AttachmentRecord> = attachments
+            .into_iter()
+            .filter_map(|a| {
+                let safe_name = sanitize_file_name(&a.file_name).ok()?;
+                Some(AttachmentRecord {
+                    id: a.id,
+                    message_id: id.clone(),
+                    blake3_hash: a.blake3_hash,
+                    file_name: safe_name,
+                    mime_type: a.mime_type,
+                    size_bytes: a.size_bytes,
+                    local_path: None,
+                    thumb_bytes: a.thumb_base64.and_then(|s| BASE64.decode(s).ok()),
+                    created_at,
+                })
+            })
+            .collect();
+
+        let urls = extract_urls(&body);
+        let msg = MessageRecord {
+            id: id.clone(),
+            peer_id: peer_id.to_string(),
+            sender_id: peer_id.to_string(),
+            seq,
+            kind: safe_kind.clone(),
+            body,
+            reply_to_id,
+            extracted_urls: urls,
+            created_at,
+            delivery_state: "delivered".into(),
+            attachments: atts.clone(),
+        };
+
+        let inserted = self.inner.db.insert_message(&msg).await?;
+        let _ = self.inner.db.update_peer_seen(peer_id, &[]).await;
+        self.inner.db.advance_peer_sync_seq(peer_id, seq).await?;
+
+        if inserted {
+            let _ = self.inner.events.send(InboxEvent::MessageReceived {
+                message_id: id,
+                peer_id: peer_id.to_string(),
+                kind: safe_kind,
+            });
+        }
+
+        if self.inner.config.auto_accept_paired {
+            for att in atts {
+                if let Some(max) = self.inner.config.auto_accept_max_bytes {
+                    if att.size_bytes > max {
+                        continue;
+                    }
+                }
+                let svc = self.clone();
+                let pid = peer_id.to_string();
+                tokio::spawn(async move {
+                    if let Err(err) = svc.download_attachment(&pid, &att).await {
+                        tracing::error!(%err, file = %att.file_name, "attachment download failed");
+                    }
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Downloads (or resumes from partial `FsStore` chunks) a BLAKE3-verified attachment
+    /// and exports it cleanly via `ExportMode::TryReference`.
+    pub async fn download_attachment(
+        &self,
+        peer_id: &str,
+        att: &AttachmentRecord,
+    ) -> Result<PathBuf> {
+        download_attachment_inner(
+            &self.inner.config,
+            &self.inner.db,
+            &self.inner.store,
+            &self.inner.endpoint,
+            &self.inner.events,
+            &self.inner.active_transfer_count,
+            peer_id,
+            att,
+        )
+        .await
+    }
+
+    fn build_endpoint_addr(&self, peer: &PeerRecord) -> Result<EndpointAddr> {
+        let id = EndpointId::from_str(&peer.node_id)
+            .map_err(|e| InboxError::Network(e.to_string()))?;
+        let addrs = peer
+            .last_addrs
+            .iter()
+            .copied()
+            .map(TransportAddr::Ip)
+            .collect::<Vec<_>>();
+        Ok(EndpointAddr::from_parts(id, addrs))
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        self.inner._router.shutdown().await.ok();
+        self.inner.endpoint.close().await;
+        self.inner.db.close().await;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct SyncProtocolHandler {
+    config: CoreConfig,
+    db: Database,
+    endpoint: Endpoint,
+    store: FsStore,
+    blob_access: BlobAccessController,
+    memory_lookup: MemoryLookup,
+    events: broadcast::Sender<InboxEvent>,
+    active_transfer_count: Arc<AtomicUsize>,
+    active_pairing_nonces: Arc<Mutex<HashMap<String, i64>>>,
+}
+
+impl std::fmt::Debug for SyncProtocolHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncProtocolHandler").finish()
+    }
+}
+
+impl ProtocolHandler for SyncProtocolHandler {
+    async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+        let remote_id = conn.remote_id();
+        let peer_str = remote_id.to_string();
+        let (mut send, mut recv) = conn.accept_bi().await.map_err(AcceptError::from_err)?;
+
+        let Some(frame) = read_frame(&mut recv).await.map_err(AcceptError::from_err)? else {
+            return Ok(());
+        };
+
+        match frame {
+            SyncFrame::PairRequest {
+                device_name,
+                device_kind,
+                nonce_hex,
+                direct_addrs,
+            } => {
+                let now = Utc::now().timestamp();
+                let nonce_valid = {
+                    let mut map = self
+                        .active_pairing_nonces
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    map.retain(|_, exp| *exp > now);
+                    map.remove(&nonce_hex).is_some()
+                };
+                if !nonce_valid {
+                    tracing::warn!(%peer_str, "rejected PairRequest with unknown/expired/reused nonce");
+                    let _ = write_frame(
+                        &mut send,
+                        &SyncFrame::Error {
+                            reason: "invalid or expired pairing ticket".into(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = send.stopped().await;
+                    return Ok(());
+                }
+
+                let raw = hex::decode(&nonce_hex).map_err(AcceptError::from_err)?;
+                let nonce: [u8; 16] = raw
+                    .try_into()
+                    .map_err(|_| AcceptError::from_err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid nonce",
+                    )))?;
+                let sas = derive_sas_code(self.endpoint.id(), remote_id, &nonce);
+
+                let _ = self
+                    .db
+                    .upsert_paired_peer(&peer_str, &device_name, &device_kind, &direct_addrs)
+                    .await
+                    .map_err(AcceptError::from_err)?;
+                self.memory_lookup.add_endpoint_info(EndpointAddr::from_parts(
+                    remote_id,
+                    direct_addrs.iter().copied().map(TransportAddr::Ip),
+                ));
+
+                let _ = self.events.send(InboxEvent::PeerPaired {
+                    node_id: peer_str,
+                    display_name: device_name,
+                });
+
+                write_frame(
+                    &mut send,
+                    &SyncFrame::PairResponse {
+                        device_name: self.config.display_name.clone(),
+                        device_kind: self.config.device_kind.as_str().to_string(),
+                        sas_code: sas,
+                        accepted: true,
+                    },
+                )
+                .await
+                .map_err(AcceptError::from_err)?;
+                send.finish().map_err(AcceptError::from_err)?;
+                let _ = send.stopped().await;
+            }
+            SyncFrame::Message {
+                id,
+                seq,
+                kind,
+                body,
+                reply_to_id,
+                created_at,
+                attachments,
+            } => {
+                if !self
+                    .db
+                    .is_peer_trusted(&peer_str)
+                    .await
+                    .map_err(AcceptError::from_err)?
+                {
+                    let _ = write_frame(
+                        &mut send,
+                        &SyncFrame::Error {
+                            reason: "untrusted peer".into(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    return Ok(());
+                }
+
+                let safe_kind = sanitize_kind(&kind);
+                let atts: Vec<AttachmentRecord> = attachments
+                    .into_iter()
+                    .filter_map(|a| {
+                        let safe_name = sanitize_file_name(&a.file_name).ok()?;
+                        Some(AttachmentRecord {
+                            id: a.id,
+                            message_id: id.clone(),
+                            blake3_hash: a.blake3_hash,
+                            file_name: safe_name,
+                            mime_type: a.mime_type,
+                            size_bytes: a.size_bytes,
+                            local_path: None,
+                            thumb_bytes: a.thumb_base64.and_then(|s| BASE64.decode(s).ok()),
+                            created_at,
+                        })
+                    })
+                    .collect();
+
+                let urls = extract_urls(&body);
+                let msg = MessageRecord {
+                    id: id.clone(),
+                    peer_id: peer_str.clone(),
+                    sender_id: peer_str.clone(),
+                    seq,
+                    kind: safe_kind.clone(),
+                    body,
+                    reply_to_id,
+                    extracted_urls: urls,
+                    created_at,
+                    delivery_state: "delivered".into(),
+                    attachments: atts.clone(),
+                };
+                let inserted = self
+                    .db
+                    .insert_message(&msg)
+                    .await
+                    .map_err(AcceptError::from_err)?;
+                let _ = self.db.update_peer_seen(&peer_str, &[]).await;
+                self.db
+                    .advance_peer_sync_seq(&peer_str, seq)
+                    .await
+                    .map_err(AcceptError::from_err)?;
+                if inserted {
+                    let _ = self.events.send(InboxEvent::MessageReceived {
+                        message_id: id.clone(),
+                        peer_id: peer_str.clone(),
+                        kind: safe_kind,
+                    });
+                }
+
+                // Trigger live auto-download for paired peers (matches handle_incoming_message).
+                if inserted && self.config.auto_accept_paired {
+                    for att in atts {
+                        if let Some(max) = self.config.auto_accept_max_bytes {
+                            if att.size_bytes > max {
+                                continue;
+                            }
+                        }
+                        let db = self.db.clone();
+                        let store = self.store.clone();
+                        let endpoint = self.endpoint.clone();
+                        let config = self.config.clone();
+                        let events = self.events.clone();
+                        let active_count = self.active_transfer_count.clone();
+                        let pid = peer_str.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = download_attachment_inner(
+                                &config,
+                                &db,
+                                &store,
+                                &endpoint,
+                                &events,
+                                &active_count,
+                                &pid,
+                                &att,
+                            )
+                            .await
+                            {
+                                tracing::error!(%err, file = %att.file_name, "live attachment auto-download failed");
+                            }
+                        });
+                    }
+                }
+
+                write_frame(
+                    &mut send,
+                    &SyncFrame::DeliveryAck {
+                        seq,
+                        message_id: id,
+                    },
+                )
+                .await
+                .map_err(AcceptError::from_err)?;
+                send.finish().map_err(AcceptError::from_err)?;
+                let _ = send.stopped().await;
+            }
+            SyncFrame::CursorSyncRequest { since_seq } => {
+                if !self
+                    .db
+                    .is_peer_trusted(&peer_str)
+                    .await
+                    .map_err(AcceptError::from_err)?
+                {
+                    let _ = send.finish();
+                    return Ok(());
+                }
+                let local_id = self.endpoint.id().to_string();
+                let missed = self
+                    .db
+                    .messages_since_seq(&local_id, &peer_str, since_seq)
+                    .await
+                    .map_err(AcceptError::from_err)?;
+                for m in missed {
+                    // Re-authorize any missed attachments so peer can pull them.
+                    for att in &m.attachments {
+                        if let Ok(h) = Hash::from_str(&att.blake3_hash) {
+                            self.blob_access.authorize_peer(remote_id, h);
+                        }
+                    }
+                    let atts = m
+                        .attachments
+                        .into_iter()
+                        .map(|a| AttachmentMeta {
+                            id: a.id,
+                            blake3_hash: a.blake3_hash,
+                            file_name: a.file_name,
+                            mime_type: a.mime_type,
+                            size_bytes: a.size_bytes,
+                            thumb_base64: a.thumb_bytes.map(|b| BASE64.encode(b)),
+                        })
+                        .collect();
+                    write_frame(
+                        &mut send,
+                        &SyncFrame::Message {
+                            id: m.id,
+                            seq: m.seq,
+                            kind: m.kind,
+                            body: m.body,
+                            reply_to_id: m.reply_to_id,
+                            created_at: m.created_at,
+                            attachments: atts,
+                        },
+                    )
+                    .await
+                    .map_err(AcceptError::from_err)?;
+                }
+                send.finish().map_err(AcceptError::from_err)?;
+                let _ = send.stopped().await;
+            }
+            _ => {
+                let _ = self.store.blobs();
+                let _ = send.finish();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Authorized-only wrapper around `iroh_blobs` provider.
+/// Checks in-memory grant cache first, then falls back to SQLite so paired
+/// downloads survive sender restarts and >24h offline windows.
+#[derive(Clone)]
+struct AuthorizedBlobsHandler {
+    store: FsStore,
+    db: Database,
+    blob_access: BlobAccessController,
+    events: broadcast::Sender<InboxEvent>,
+    active_transfer_count: Arc<AtomicUsize>,
+}
+
+/// Guarantees authoritative active-count decrement AND a terminal `TransferFailed` event
+/// if a serve/download future is cancelled or dropped.
+struct ActiveTransferGuard {
+    events: broadcast::Sender<InboxEvent>,
+    active_count: Arc<AtomicUsize>,
+    transfer_id: String,
+    finished: bool,
+    decremented: bool,
+}
+
+impl ActiveTransferGuard {
+    fn new(
+        events: broadcast::Sender<InboxEvent>,
+        active_count: Arc<AtomicUsize>,
+        transfer_id: String,
+        attachment_id: String,
+        direction: &str,
+        phase: &str,
+        total_bytes: u64,
+    ) -> Self {
+        active_count.fetch_add(1, Ordering::SeqCst);
+        let _ = events.send(InboxEvent::TransferProgress {
+            transfer_id: transfer_id.clone(),
+            attachment_id,
+            direction: direction.to_string(),
+            phase: phase.to_string(),
+            bytes_done: 0,
+            total_bytes,
+            speed_bps: 0,
+        });
+        Self {
+            events,
+            active_count,
+            transfer_id,
+            finished: false,
+            decremented: false,
+        }
+    }
+
+    /// Marks the transfer done and decrements the authoritative counter BEFORE
+    /// the caller emits `TransferCompleted` so listeners immediately observe `0`.
+    fn complete(mut self) {
+        self.finished = true;
+    }
+
+    fn fail(mut self, error: String) {
+        if !self.finished {
+            self.finished = true;
+            self.active_count.fetch_sub(1, Ordering::SeqCst);
+            let _ = self.events.send(InboxEvent::TransferFailed {
+                transfer_id: self.transfer_id.clone(),
+                error,
+            });
+            self.decremented = true;
+        }
+    }
+}
+
+impl Drop for ActiveTransferGuard {
+    fn drop(&mut self) {
+        if !self.decremented {
+            self.active_count.fetch_sub(1, Ordering::SeqCst);
+        }
+        if !self.finished {
+            let _ = self.events.send(InboxEvent::TransferFailed {
+                transfer_id: self.transfer_id.clone(),
+                error: "transfer cancelled".into(),
+            });
+        }
+    }
+}
+
+impl std::fmt::Debug for AuthorizedBlobsHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizedBlobsHandler").finish()
+    }
+}
+
+impl ProtocolHandler for AuthorizedBlobsHandler {
+    async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+        let remote_id = conn.remote_id();
+        let conn_id = conn.stable_id() as u64;
+        loop {
+            let (send, recv) = match conn.accept_bi().await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::debug!(%remote_id, %e, "blob conn accept_bi ended");
+                    return Ok(());
+                }
+            };
+            let mut pair = iroh_blobs::provider::StreamPair::new(
+                conn_id,
+                recv,
+                send,
+                iroh_blobs::provider::events::EventSender::DEFAULT,
+            );
+            let req = match pair.read_request().await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!(%remote_id, err = %format!("{e:#}"), "blob read_request failed");
+                    return Err(AcceptError::from_err(e));
+                }
+            };
+
+            match req {
+                iroh_blobs::protocol::Request::Get(get_req) => {
+                    let hash_str = get_req.hash.to_string();
+                    let mut authorized = self.blob_access.is_authorized(&remote_id, &get_req.hash);
+                    if !authorized {
+                        if self
+                            .db
+                            .is_attachment_authorized_for_peer(&remote_id.to_string(), &hash_str)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            self.blob_access.authorize_peer(remote_id, get_req.hash);
+                            authorized = true;
+                        }
+                    }
+                    if !authorized {
+                        tracing::warn!(%remote_id, hash = %get_req.hash, "unauthorized blob get rejected");
+                        return Err(AcceptError::from_err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "blob hash not authorized for peer",
+                        )));
+                    }
+                    tracing::info!(%remote_id, hash = %get_req.hash, "serving authorized blob get");
+                    let transfer_id = Ulid::new().to_string();
+                    let started = Instant::now();
+                    let guard = ActiveTransferGuard::new(
+                        self.events.clone(),
+                        self.active_transfer_count.clone(),
+                        transfer_id.clone(),
+                        hash_str.clone(),
+                        "send",
+                        "sending",
+                        0,
+                    );
+                    if let Err(e) =
+                        iroh_blobs::provider::handle_get(pair, (*self.store).clone(), get_req).await
+                    {
+                        let msg = format!("{e:#}");
+                        tracing::error!(%remote_id, err = %msg, "handle_get failed");
+                        guard.fail(msg);
+                        return Err(AcceptError::from_err(e));
+                    }
+                    guard.complete();
+                    let _ = self.events.send(InboxEvent::TransferCompleted {
+                        transfer_id,
+                        attachment_id: hash_str,
+                        local_path: String::new(),
+                        bytes_total: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        avg_mbps: 0.0,
+                    });
+                    tracing::info!(%remote_id, "handle_get finished cleanly");
+                }
+                other => {
+                    tracing::warn!(%remote_id, ?other, "rejected non-Get blob request");
+                    return Err(AcceptError::from_err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "push/unlisted blob requests are disabled",
+                    )));
+                }
+            }
+        }
+    }
+}
+
+async fn download_attachment_inner(
+    config: &CoreConfig,
+    db: &Database,
+    store: &FsStore,
+    endpoint: &Endpoint,
+    events: &broadcast::Sender<InboxEvent>,
+    active_count: &Arc<AtomicUsize>,
+    peer_id: &str,
+    att: &AttachmentRecord,
+) -> Result<PathBuf> {
+    let peer = db
+        .get_peer(peer_id)
+        .await?
+        .ok_or_else(|| InboxError::NotFound(format!("peer {peer_id}")))?;
+    let remote_id =
+        EndpointId::from_str(&peer.node_id).map_err(|e| InboxError::Network(e.to_string()))?;
+    let hash = Hash::from_str(&att.blake3_hash)
+        .map_err(|e| InboxError::Transfer(format!("invalid BLAKE3 hash: {e}")))?;
+
+    let transfer_id = Ulid::new().to_string();
+    let now = Utc::now().timestamp_millis();
+    db.upsert_transfer(&TransferRecord {
+        id: transfer_id.clone(),
+        attachment_id: att.id.clone(),
+        direction: "receive".into(),
+        peer_id: peer_id.to_string(),
+        blake3_hash: att.blake3_hash.clone(),
+        state: "active".into(),
+        bytes_done: 0,
+        total_bytes: att.size_bytes,
+        last_error: None,
+        updated_at: now,
+    })
+    .await?;
+
+    let started = Instant::now();
+    let mut sampler = ProgressSampler::new();
+    let active_guard = ActiveTransferGuard::new(
+        events.clone(),
+        active_count.clone(),
+        transfer_id.clone(),
+        att.id.clone(),
+        "receive",
+        "connecting",
+        att.size_bytes,
+    );
+    let downloader = store.downloader(endpoint);
+    let mut last_bytes = 0u64;
+
+    let stream_res = async {
+        let mut dl = downloader
+            .download(hash, [remote_id])
+            .stream()
+            .await
+            .map_err(|e| InboxError::Transfer(format!("download start failed: {e}")))?;
+
+        while let Some(item) = dl.next().await {
+            match item {
+                DownloadProgressItem::Progress(bytes_done) => {
+                    last_bytes = bytes_done;
+                    if let Some(speed_bps) = sampler.sample(bytes_done, false) {
+                        let _ = events.send(InboxEvent::TransferProgress {
+                            transfer_id: transfer_id.clone(),
+                            attachment_id: att.id.clone(),
+                            direction: "receive".into(),
+                            phase: "downloading".into(),
+                            bytes_done,
+                            total_bytes: att.size_bytes,
+                            speed_bps,
+                        });
+                        let _ = db
+                            .update_transfer_progress(&transfer_id, "active", bytes_done, None)
+                            .await;
+                    }
+                }
+                DownloadProgressItem::Error(err) => {
+                    return Err(InboxError::Transfer(format!(
+                        "download stream error: {err:#}"
+                    )));
+                }
+                DownloadProgressItem::DownloadError => {
+                    return Err(InboxError::Transfer(
+                        "download failed (DownloadError)".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = stream_res {
+        let err_msg = err.to_string();
+        let _ = db
+            .update_transfer_progress(&transfer_id, "failed", last_bytes, Some(&err_msg))
+            .await;
+        active_guard.fail(err_msg);
+        return Err(err);
+    }
+
+    let dest = unique_destination_path(&config.download_dir, &att.file_name)?;
+    let abs_dest = if dest.is_absolute() {
+        dest
+    } else {
+        std::env::current_dir()?.join(dest)
+    };
+
+    let export_res = store
+        .blobs()
+        .export_with_opts(ExportOptions {
+            hash,
+            target: abs_dest.clone(),
+            mode: ExportMode::TryReference,
+        })
+        .finish()
+        .await;
+    if let Err(e) = export_res {
+        tracing::warn!(error = %format!("{e:?}"), "TryReference export failed; falling back to Copy");
+        if let Err(e2) = store
+            .blobs()
+            .export_with_opts(ExportOptions {
+                hash,
+                target: abs_dest.clone(),
+                mode: ExportMode::Copy,
+            })
+            .finish()
+            .await
+        {
+            let err_msg = format!("export failed: {e2:?}");
+            let _ = db
+                .update_transfer_progress(&transfer_id, "failed", last_bytes, Some(&err_msg))
+                .await;
+            active_guard.fail(err_msg.clone());
+            return Err(InboxError::Transfer(err_msg));
+        }
+    }
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let avg_mbps = sampler.avg_mbps(att.size_bytes);
+    let path_str = abs_dest.to_string_lossy().to_string();
+
+    db.update_attachment_local_path(&att.id, &path_str).await?;
+    db.update_transfer_progress(&transfer_id, "completed", att.size_bytes, None)
+        .await?;
+
+    active_guard.complete();
+    let _ = events.send(InboxEvent::TransferCompleted {
+        transfer_id,
+        attachment_id: att.id.clone(),
+        local_path: path_str,
+        bytes_total: att.size_bytes,
+        elapsed_ms,
+        avg_mbps,
+    });
+
+    Ok(abs_dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::CongestionMode;
+
+    fn test_cfg(dir: &Path, name: &str, auto_accept: bool) -> CoreConfig {
+        let mut c = CoreConfig::default_for(name);
+        c.data_dir = dir.join(format!("{name}-data"));
+        c.download_dir = dir.join(format!("{name}-dl"));
+        c.congestion_mode = CongestionMode::Bbr3;
+        c.enable_mdns = false;
+        c.auto_accept_paired = auto_accept;
+        c
+    }
+
+    #[tokio::test]
+    async fn rejects_unsolicited_pairing_and_delivers_live_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sender = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "sender", true),
+            &tmp.path().join("sender.key"),
+        )
+        .await
+        .unwrap();
+        let receiver = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "receiver", true),
+            &tmp.path().join("receiver.key"),
+        )
+        .await
+        .unwrap();
+
+        // 1. Forged pairing ticket with a nonce receiver never issued MUST be rejected.
+        let forged = PairingTicket::create(
+            receiver.node_id(),
+            "Receiver",
+            "windows",
+            receiver.local_addrs(),
+        )
+        .encode()
+        .unwrap();
+        assert!(sender.pair_with_ticket(&forged).await.is_err());
+        assert!(!receiver
+            .db()
+            .is_peer_trusted(&sender.node_id().to_string())
+            .await
+            .unwrap());
+
+        // 2. Real pairing ticket succeeds ONCE, and replaying the same ticket MUST fail.
+        let (_, real_ticket) = receiver.create_pairing_ticket().unwrap();
+        let (peer, _sas) = sender.pair_with_ticket(&real_ticket).await.unwrap();
+        assert!(receiver
+            .db()
+            .is_peer_trusted(&sender.node_id().to_string())
+            .await
+            .unwrap());
+        assert!(sender.pair_with_ticket(&real_ticket).await.is_err());
+
+        // 3. Concurrent outgoing sends get distinct monotonic seqs with zero drops.
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let s = sender.clone();
+            let pid = peer.node_id.clone();
+            handles.push(tokio::spawn(async move {
+                s.send_text_message(&pid, format!("msg-{i}"), None).await
+            }));
+        }
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+        let sent = sender
+            .db()
+            .list_messages(&peer.node_id, None, 20)
+            .await
+            .unwrap();
+        assert_eq!(sent.len(), 8);
+
+        // 4. Live incoming file triggers automatic download via SyncProtocolHandler.
+        let mut rx = receiver.subscribe();
+        let payload = vec![0x5Au8; 256 * 1024];
+        let src_path = tmp.path().join("live-test.bin");
+        fs::write(&src_path, &payload).unwrap();
+        let expected_hash = blake3::hash(&payload).to_hex().to_string();
+
+        sender
+            .send_file_message(&peer.node_id, &src_path, "live send")
+            .await
+            .unwrap();
+
+        let saved_path = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    InboxEvent::TransferCompleted { local_path, .. } => return local_path,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("live auto-download did not complete in time");
+
+        let got = fs::read(&saved_path).unwrap();
+        assert_eq!(got.len(), payload.len());
+        assert_eq!(blake3::hash(&got).to_hex().to_string(), expected_hash);
+
+        // Give drop guards on async tasks a tick to finish decrementing.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(sender.active_transfer_count(), 0);
+        assert_eq!(receiver.active_transfer_count(), 0);
+
+        // 5. DB-backed persistent auth remains valid even if in-memory cache is cleared.
+        receiver.inner.blob_access.revoke_peer(&sender.node_id());
+        assert!(sender
+            .db()
+            .is_attachment_authorized_for_peer(
+                &peer.node_id,
+                &expected_hash
+            )
+            .await
+            .unwrap());
+
+        sender.shutdown().await.unwrap();
+        receiver.shutdown().await.unwrap();
+    }
+}

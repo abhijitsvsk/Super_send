@@ -1,0 +1,110 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Congestion control algorithm for QUIC transport.
+///
+/// Defaults to `Bbr3` on **both** desktop and Android to avoid the severe
+/// CUBIC LAN throughput collapse documented in `n0-computer/iroh#4286`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CongestionMode {
+    #[default]
+    Bbr3,
+    Cubic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Windows,
+    Linux,
+    Macos,
+    Android,
+    Ios,
+    Unknown,
+}
+
+impl DeviceKind {
+    pub fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "android") {
+            Self::Android
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else if cfg!(target_os = "macos") {
+            Self::Macos
+        } else if cfg!(target_os = "ios") {
+            Self::Ios
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::Linux => "linux",
+            Self::Macos => "macos",
+            Self::Android => "android",
+            Self::Ios => "ios",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreConfig {
+    /// Display name shown to paired devices (e.g., "Laptop · Windows", "Laptop · Fedora").
+    pub display_name: String,
+    pub device_kind: DeviceKind,
+    /// Directory storing the SQLite DB, blob store, and key fallback.
+    /// Keep this on a native OS filesystem — NEVER on a dual-boot shared NTFS partition.
+    pub data_dir: PathBuf,
+    /// Directory where completed received files are exported.
+    pub download_dir: PathBuf,
+    /// QUIC congestion mode (`Bbr3` default on all platforms).
+    pub congestion_mode: CongestionMode,
+    /// Enable mDNS LAN discovery in addition to hotspot gateway / manual IP / QR pairing.
+    pub enable_mdns: bool,
+    /// Optional fixed UDP listen port (`0` = OS ephemeral port).
+    pub listen_port: u16,
+    /// Auto-accept and auto-save files from already-paired trusted devices.
+    pub auto_accept_paired: bool,
+    /// Optional maximum byte size for auto-accept (`None` = unlimited).
+    pub auto_accept_max_bytes: Option<u64>,
+}
+
+impl CoreConfig {
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("local-inbox.db")
+    }
+
+    pub fn blob_store_dir(&self) -> PathBuf {
+        self.data_dir.join("blobs")
+    }
+
+    pub fn key_fallback_path(&self) -> PathBuf {
+        self.data_dir.join("device.key")
+    }
+
+    pub fn default_for(display_name: impl Into<String>) -> Self {
+        let data_dir = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("LocalInbox");
+        let download_dir = dirs::download_dir()
+            .unwrap_or_else(|| data_dir.join("downloads"))
+            .join("SuperSend");
+        Self {
+            display_name: display_name.into(),
+            device_kind: DeviceKind::current(),
+            data_dir,
+            download_dir,
+            congestion_mode: CongestionMode::Bbr3,
+            enable_mdns: true,
+            listen_port: 0,
+            auto_accept_paired: true,
+            auto_accept_max_bytes: None,
+        }
+    }
+}

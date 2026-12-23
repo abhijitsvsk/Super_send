@@ -1,0 +1,93 @@
+use crate::config::CongestionMode;
+use crate::error::{InboxError, Result};
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::endpoint::{MtuDiscoveryConfig, QuicTransportConfig, VarInt};
+use iroh::{Endpoint, RelayMode, SecretKey};
+use iroh_mdns_address_lookup::MdnsAddressLookup;
+use noq_proto::congestion::{Bbr3Config, CubicConfig};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Builds a QUIC transport profile tuned for high-throughput LAN / 5 GHz phone hotspot transfers.
+///
+/// Key fixes vs LocalSend / Lightning P2P defaults:
+/// - 32 MiB stream / 64 MiB connection receive windows (vs LocalSend's default ~64 KiB h2 window).
+/// - `Bbr3Config` enabled on **both** Windows/Fedora and Android (avoiding CUBIC's ~30x LAN slowdown).
+pub fn build_transport_config(mode: CongestionMode) -> QuicTransportConfig {
+    let mut builder = QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(32 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(64 * 1024 * 1024))
+        .send_window(64 * 1024 * 1024)
+        .keep_alive_interval(Duration::from_secs(10))
+        .max_idle_timeout(Some(
+            Duration::from_secs(30)
+                .try_into()
+                .expect("valid idle timeout"),
+        ))
+        .mtu_discovery_config(Some(MtuDiscoveryConfig::default()));
+
+    builder = match mode {
+        CongestionMode::Bbr3 => {
+            builder.congestion_controller_factory(Arc::new(Bbr3Config::default()))
+        }
+        CongestionMode::Cubic => {
+            builder.congestion_controller_factory(Arc::new(CubicConfig::default()))
+        }
+    };
+
+    builder.build()
+}
+
+/// Binds a strictly local-only `iroh` endpoint:
+/// - **NO** `presets::N0`
+/// - **NO** public DNS discovery
+/// - **NO** external relay fallback (`RelayMode::Disabled`)
+///
+/// Guarantees zero internet dependency and zero mobile-data usage on a phone hotspot.
+pub async fn bind_local_only_endpoint(
+    secret_key: SecretKey,
+    mode: CongestionMode,
+    enable_mdns: bool,
+    listen_port: u16,
+) -> Result<(Endpoint, MemoryLookup, Option<MdnsAddressLookup>)> {
+    let memory_lookup = MemoryLookup::new();
+    // `presets::Minimal` sets ONLY the rustls crypto provider — zero DNS, zero Pkarr, zero relays.
+    let mut builder = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(secret_key)
+        .relay_mode(RelayMode::Disabled)
+        .address_lookup(memory_lookup.clone())
+        .transport_config(build_transport_config(mode));
+    if listen_port != 0 {
+        let addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, listen_port);
+        builder = builder
+            .bind_addr(std::net::SocketAddr::V4(addr))
+            .map_err(|e| InboxError::Network(format!("invalid listen port {listen_port}: {e}")))?;
+    }
+    let endpoint = builder
+        .bind()
+        .await
+        .map_err(|e| InboxError::Network(format!("failed to bind iroh endpoint: {e}")))?;
+
+    let mdns = if enable_mdns {
+        match MdnsAddressLookup::builder().build(endpoint.id()) {
+            Ok(mdns) => match endpoint.address_lookup() {
+                Ok(services) => {
+                    services.add(mdns.clone());
+                    Some(mdns)
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "endpoint has no address-lookup registry; using direct/hotspot addrs");
+                    None
+                }
+            },
+            Err(err) => {
+                tracing::warn!(%err, "mDNS unavailable (common on phone hotspots); using direct/gateway addrs");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok((endpoint, memory_lookup, mdns))
+}

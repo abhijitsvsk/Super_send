@@ -1,0 +1,16 @@
+/target
+/ui/node_modules
+/ui/dist
+/src-tauri/gen/android/build
+/src-tauri/gen/android/app/build
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+Thumbs.db
+*.key
+*.apk
+*.aab
+*.jks
+*.keystore
+.env
