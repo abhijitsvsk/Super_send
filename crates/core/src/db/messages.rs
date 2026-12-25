@@ -332,6 +332,24 @@ impl Database {
         Ok(msgs)
     }
 
+    /// Loads outgoing messages still waiting in `queued` state so reconnect/retry loops can deliver them.
+    pub async fn list_queued_messages(
+        &self,
+        peer_id: &str,
+        limit: i64,
+    ) -> Result<Vec<MessageRecord>> {
+        let rows: Vec<MessageRow> = sqlx::query_as(
+            "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
+             FROM messages WHERE peer_id = ? AND delivery_state = 'queued'
+             ORDER BY seq ASC LIMIT ?",
+        )
+        .bind(peer_id)
+        .bind(limit)
+        .fetch_all(self.pool())
+        .await?;
+        self.hydrate_messages(rows).await
+    }
+
     /// Returns all outgoing messages for `sender_id` addressed to `peer_id` with `seq > since_seq`
     /// so offline devices catch up seamlessly on reconnect.
     pub async fn messages_since_seq(

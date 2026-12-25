@@ -23,7 +23,7 @@
                    "active":  true,
                    "targets":  "all",
                    "android":  {
-                                   "versionCode":  1002
+                                   "versionCode":  1003
                                },
                    "icon":  [
                                 "icons/icon.png",

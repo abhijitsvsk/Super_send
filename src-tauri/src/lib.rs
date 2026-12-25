@@ -46,6 +46,7 @@ struct DeviceInfo {
     node_id: String,
     display_name: String,
     gateways: Vec<String>,
+    local_addrs: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -62,10 +63,17 @@ async fn device_info(state: State<'_, AppState>) -> Result<DeviceInfo, String> {
         .into_iter()
         .map(|ip| ip.to_string())
         .collect();
+    let local_addrs = state
+        .service
+        .local_addrs()
+        .into_iter()
+        .map(|sa| sa.to_string())
+        .collect();
     Ok(DeviceInfo {
         node_id: state.service.node_id().to_string(),
         display_name: state.service.config().display_name.clone(),
         gateways,
+        local_addrs,
     })
 }
 
@@ -157,6 +165,23 @@ async fn sync_peer(state: State<'_, AppState>, peer_id: String) -> Result<(), St
     state
         .service
         .sync_with_peer(&peer_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_peer_addr(
+    state: State<'_, AppState>,
+    peer_id: String,
+    addr: String,
+) -> Result<(), String> {
+    let parsed: std::net::SocketAddr = addr
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid IP:port '{addr}': {e}"))?;
+    state
+        .service
+        .update_peer_addr(&peer_id, parsed)
         .await
         .map_err(|e| e.to_string())
 }
@@ -331,6 +356,7 @@ pub fn run() {
                 "Laptop · Linux"
             };
             let mut cfg = CoreConfig::default_for(device_name);
+            cfg.listen_port = local_inbox_core::config::DEFAULT_LISTEN_PORT;
             if let Ok(app_dir) = app.path().app_local_data_dir() {
                 cfg.data_dir = app_dir;
             }
@@ -443,6 +469,7 @@ pub fn run() {
             send_text,
             send_file,
             sync_peer,
+            set_peer_addr,
             download_attachment,
             take_pending_shares,
             get_app_version,

@@ -24,7 +24,7 @@ use iroh_blobs::api::blobs::{AddPathOptions, ExportMode, ExportOptions, ImportMo
 use iroh_blobs::api::downloader::DownloadProgressItem;
 use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::{BlobFormat, Hash};
-use iroh_mdns_address_lookup::MdnsAddressLookup;
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
@@ -70,6 +70,8 @@ struct Inner {
     /// Single-use active pairing nonces -> unix expiry seconds.
     /// Prevents unsolicited LAN devices from auto-trusting themselves.
     active_pairing_nonces: Arc<Mutex<HashMap<String, i64>>>,
+    /// Background discovery & queued-message retry tasks aborted on shutdown.
+    bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl InboxService {
@@ -146,7 +148,7 @@ impl InboxService {
             .accept(iroh_blobs::ALPN, blobs_proto)
             .spawn();
 
-        Ok(Self {
+        let svc = Self {
             inner: Arc::new(Inner {
                 config,
                 db,
@@ -155,12 +157,71 @@ impl InboxService {
                 store,
                 blob_access,
                 memory_lookup,
-                _mdns: mdns,
+                _mdns: mdns.clone(),
                 events,
                 active_transfer_count,
                 active_pairing_nonces,
+                bg_tasks: Mutex::new(Vec::new()),
             }),
-        })
+        };
+
+        // 1. Watch mDNS discoveries to auto-refresh paired peers' LAN IPs and flush queued messages.
+        if let Some(mdns_lookup) = mdns {
+            let svc_bg = svc.clone();
+            let handle = tokio::spawn(async move {
+                let mut stream = mdns_lookup.subscribe().await;
+                while let Some(ev) = stream.next().await {
+                    if let DiscoveryEvent::Discovered { endpoint_info, .. } = ev {
+                        let pid = endpoint_info.endpoint_id.to_string();
+                        if !svc_bg.inner.db.is_peer_trusted(&pid).await.unwrap_or(false) {
+                            continue;
+                        }
+                        let ips: Vec<SocketAddr> = endpoint_info
+                            .data
+                            .ip_addrs()
+                            .copied()
+                            .filter(|sa| is_local_ip(&sa.ip()))
+                            .collect();
+                        if !ips.is_empty() {
+                            svc_bg.inner.memory_lookup.add_endpoint_info(EndpointAddr::from_parts(
+                                endpoint_info.endpoint_id,
+                                ips.iter().copied().map(TransportAddr::Ip),
+                            ));
+                            let _ = svc_bg.inner.db.update_peer_seen(&pid, &ips).await;
+                            tracing::info!(peer = %pid, addrs = ?ips, "mDNS refreshed paired peer address");
+                        }
+                        let _ = svc_bg.flush_queued_messages(&pid).await;
+                        let _ = svc_bg.sync_with_peer(&pid).await;
+                    }
+                }
+            });
+            svc.inner.bg_tasks.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
+        }
+
+        // 2. Periodically retry queued outgoing messages so hotspot<->Wi-Fi transitions recover automatically.
+        {
+            let svc_retry = svc.clone();
+            let handle = tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(8));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    let Ok(peers) = svc_retry.inner.db.list_trusted_peers().await else {
+                        continue;
+                    };
+                    for peer in peers {
+                        if let Ok(queued) = svc_retry.inner.db.list_queued_messages(&peer.node_id, 20).await {
+                            if !queued.is_empty() {
+                                let _ = svc_retry.flush_queued_messages(&peer.node_id).await;
+                            }
+                        }
+                    }
+                }
+            });
+            svc.inner.bg_tasks.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
+        }
+
+        Ok(svc)
     }
 
     pub fn node_id(&self) -> EndpointId {
@@ -470,6 +531,37 @@ impl InboxService {
         }
 
         Ok(msg)
+    }
+
+    /// Updates a paired peer's direct `IP:port` (manual fallback when Wi-Fi extenders drop mDNS),
+    /// flushes queued outgoing messages, and pulls missed messages.
+    pub async fn update_peer_addr(&self, peer_id: &str, addr: SocketAddr) -> Result<()> {
+        if !self.inner.db.is_peer_trusted(peer_id).await? {
+            return Err(InboxError::UntrustedPeer(peer_id.to_string()));
+        }
+        let remote_id = EndpointId::from_str(peer_id)
+            .map_err(|e| InboxError::InvalidPath(format!("invalid peer id: {e}")))?;
+        self.inner.memory_lookup.add_endpoint_info(EndpointAddr::from_parts(
+            remote_id,
+            [TransportAddr::Ip(addr)],
+        ));
+        self.inner.db.update_peer_seen(peer_id, &[addr]).await?;
+        let _ = self.flush_queued_messages(peer_id).await;
+        let _ = self.sync_with_peer(peer_id).await;
+        Ok(())
+    }
+
+    async fn flush_queued_messages(&self, peer_id: &str) -> Result<usize> {
+        let queued = self.inner.db.list_queued_messages(peer_id, 50).await?;
+        let mut sent = 0usize;
+        for msg in queued {
+            if self.push_message_to_peer(&msg).await.is_ok() {
+                sent += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(sent)
     }
 
     /// Requests any missed messages from a paired peer since our last `last_sync_seq`.
@@ -925,6 +1017,12 @@ impl InboxService {
     }
 
     pub async fn shutdown(self) -> Result<()> {
+        {
+            let mut tasks = self.inner.bg_tasks.lock().unwrap_or_else(|e| e.into_inner());
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
         self.inner._router.shutdown().await.ok();
         self.inner.endpoint.close().await;
         self.inner.db.close().await;
@@ -955,6 +1053,10 @@ impl ProtocolHandler for SyncProtocolHandler {
     async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
         let remote_id = conn.remote_id();
         let peer_str = remote_id.to_string();
+        let remote_ip: Option<SocketAddr> = conn.paths().iter().find_map(|p| match p.remote_addr() {
+            TransportAddr::Ip(sa) if is_local_ip(&sa.ip()) => Some(*sa),
+            _ => None,
+        });
         let (mut send, mut recv) = conn.accept_bi().await.map_err(AcceptError::from_err)?;
 
         let Some(frame) = read_frame(&mut recv).await.map_err(AcceptError::from_err)? else {
@@ -1093,7 +1195,15 @@ impl ProtocolHandler for SyncProtocolHandler {
                     .insert_message(&msg)
                     .await
                     .map_err(AcceptError::from_err)?;
-                let _ = self.db.update_peer_seen(&peer_str, &[]).await;
+                if let Some(sa) = remote_ip {
+                    self.memory_lookup.add_endpoint_info(EndpointAddr::from_parts(
+                        remote_id,
+                        [TransportAddr::Ip(sa)],
+                    ));
+                    let _ = self.db.update_peer_seen(&peer_str, &[sa]).await;
+                } else {
+                    let _ = self.db.update_peer_seen(&peer_str, &[]).await;
+                }
                 self.db
                     .advance_peer_sync_seq(&peer_str, seq)
                     .await

@@ -81,6 +81,10 @@
       <input id="ticketIn" type="text" placeholder="Paste other device's localinbox://pair/... ticket" />
       <button id="btnPair">Pair Device (1-time)</button>
       <div id="pairOut" class="meta"></div>
+      <div class="row" style="margin-top:6px;">
+        <input id="peerAddrIn" type="text" placeholder="Manual peer IP:port if switched Wi-Fi (e.g. 192.168.1.21:42424)" style="flex:1;" />
+        <button id="btnSetPeerAddr">Update Peer Addr &amp; Sync</button>
+      </div>
     </details>
   </section>
 
@@ -263,6 +267,21 @@
       }
     };
 
+    $('btnSetPeerAddr').onclick = async () => {
+      try {
+        const peerId = $('peerSelect').value;
+        const addr = $('peerAddrIn').value.trim();
+        if (!peerId || peerId === 'self') throw new Error('Select a paired device first');
+        if (!addr) throw new Error('Enter IP:port (shown at top of the other device)');
+        await invoke('set_peer_addr', { peerId, addr });
+        $('pairOut').textContent = `Updated peer addr to ${addr} and synced!`;
+        $('peerAddrIn').value = '';
+        await refreshMessages();
+      } catch (e) {
+        $('pairOut').textContent = 'Update addr error: ' + e;
+      }
+    };
+
     $('btnSendText').onclick = async () => {
       try {
         const text = $('msgIn').value.trim();
@@ -392,7 +411,8 @@
           const ver = await invoke('get_app_version');
           verLabel = ` | v${ver.versionName} (${ver.versionCode || 'desktop'})`;
         } catch (_) {}
-        $('status').textContent = `Node: ${info.node_id.slice(0,16)}...${verLabel} | Gateways: ${(info.gateways || []).join(', ') || 'none'} | Local-only`;
+        const addrLabel = (info.local_addrs && info.local_addrs.length) ? info.local_addrs.join(', ') : 'none';
+        $('status').textContent = `Node: ${info.node_id.slice(0,16)}...${verLabel} | Addr: ${addrLabel} | Local-only`;
         await refreshPeers();
         await refreshMessages();
         await checkPendingShares();

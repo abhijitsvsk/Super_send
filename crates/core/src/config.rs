@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Default fixed UDP listen port so restarts keep the same reachable address.
+/// Falls back to an ephemeral port (`0`) automatically if already bound.
+pub const DEFAULT_LISTEN_PORT: u16 = 42424;
+
 /// Congestion control algorithm for QUIC transport.
 ///
 /// Defaults to `Bbr3` on **both** desktop and Android to avoid the severe

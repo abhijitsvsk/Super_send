@@ -51,22 +51,37 @@ pub async fn bind_local_only_endpoint(
     listen_port: u16,
 ) -> Result<(Endpoint, MemoryLookup, Option<MdnsAddressLookup>)> {
     let memory_lookup = MemoryLookup::new();
-    // `presets::Minimal` sets ONLY the rustls crypto provider — zero DNS, zero Pkarr, zero relays.
-    let mut builder = Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .secret_key(secret_key)
-        .relay_mode(RelayMode::Disabled)
-        .address_lookup(memory_lookup.clone())
-        .transport_config(build_transport_config(mode));
-    if listen_port != 0 {
-        let addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, listen_port);
-        builder = builder
-            .bind_addr(std::net::SocketAddr::V4(addr))
-            .map_err(|e| InboxError::Network(format!("invalid listen port {listen_port}: {e}")))?;
-    }
-    let endpoint = builder
-        .bind()
-        .await
-        .map_err(|e| InboxError::Network(format!("failed to bind iroh endpoint: {e}")))?;
+    let build_with_port = |port: u16| -> Result<_> {
+        // `presets::Minimal` sets ONLY the rustls crypto provider — zero DNS, zero Pkarr, zero relays.
+        let mut builder = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(secret_key.clone())
+            .relay_mode(RelayMode::Disabled)
+            .address_lookup(memory_lookup.clone())
+            .transport_config(build_transport_config(mode));
+        if port != 0 {
+            let addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port);
+            builder = builder
+                .bind_addr(std::net::SocketAddr::V4(addr))
+                .map_err(|e| InboxError::Network(format!("invalid listen port {port}: {e}")))?;
+        }
+        Ok(builder)
+    };
+
+    let endpoint = match build_with_port(listen_port)?.bind().await {
+        Ok(ep) => ep,
+        Err(first_err) if listen_port != 0 => {
+            tracing::warn!(port = listen_port, %first_err, "preferred listen port unavailable; falling back to ephemeral port");
+            build_with_port(0)?
+                .bind()
+                .await
+                .map_err(|e| InboxError::Network(format!("failed to bind iroh endpoint: {e}")))?
+        }
+        Err(err) => {
+            return Err(InboxError::Network(format!(
+                "failed to bind iroh endpoint: {err}"
+            )));
+        }
+    };
 
     let mdns = if enable_mdns {
         match MdnsAddressLookup::builder().build(endpoint.id()) {
