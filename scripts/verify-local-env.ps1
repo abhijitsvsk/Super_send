@@ -3,8 +3,8 @@ $ErrorActionPreference = "Continue"
 Write-Host "=== Super Send Local Windows Diagnostics ===" -ForegroundColor Cyan
 
 # 1. Process count (single-instance check)
-$procs = @(Get-Process -Name "local-inbox-app" -ErrorAction SilentlyContinue)
-Write-Host ("Running local-inbox-app.exe count: {0}" -f $procs.Count)
+$procs = @(Get-Process -Name "Super Send", "local-inbox-app" -ErrorAction SilentlyContinue)
+Write-Host ("Running Super Send process count: {0}" -f $procs.Count)
 $procs | Select-Object Id, Path, StartTime | Format-Table -AutoSize
 
 # 2. UDP listeners (42424 QUIC, 42425 signed LAN beacon)
@@ -18,8 +18,8 @@ Get-NetConnectionProfile | Select-Object Name, InterfaceAlias, NetworkCategory |
 Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } |
     Select-Object InterfaceAlias, IPAddress, PrefixLength | Format-Table -AutoSize
 
-# 4. Windows Firewall inbound rules for local-inbox-app.exe
-Write-Host "Firewall Rules matching local-inbox / Super Send:" -ForegroundColor Cyan
+# 4. Windows Firewall inbound rules for Super Send
+Write-Host "Firewall Rules matching Super Send / local-inbox:" -ForegroundColor Cyan
 Get-NetFirewallRule -Direction Inbound -ErrorAction SilentlyContinue |
     Where-Object { $_.DisplayName -match "local-inbox|super send" } |
     Select-Object DisplayName, Enabled, Action, Profile | Format-Table -AutoSize

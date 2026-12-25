@@ -3,7 +3,7 @@ import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
-const exeName = process.platform === "win32" ? "local-inbox-app.exe" : "local-inbox-app";
+const exeName = process.platform === "win32" ? "Super Send.exe" : "Super Send";
 const appBinary = path.join(repoRoot, "target", "release", exeName);
 
 let tauriDriver: ChildProcess | null = null;

@@ -141,11 +141,11 @@ jobs:
         with:
           workspaces: ". -> target"
 
-      - name: Build Windows Super Send executable & bench-cli
+      - name: Build Windows Super Send executable, installer & bench-cli
         run: |
           cargo build --release -p bench-cli
           cd src-tauri
-          npx --yes @tauri-apps/cli@2 build --no-bundle --ci
+          npx --yes @tauri-apps/cli@2 build --bundles nsis --ci
 
       - name: Install tauri-driver & matching msedgedriver
         run: |
@@ -159,11 +159,13 @@ jobs:
           pnpm --dir tests/desktop-e2e install
           pnpm --dir tests/desktop-e2e test
 
-      - name: Upload Windows executable
+      - name: Upload Windows executable & installer
         uses: actions/upload-artifact@v4
         with:
           name: super-send-windows-x64
-          path: target/release/local-inbox-app.exe
+          path: |
+            target/release/Super Send.exe
+            target/release/bundle/nsis/*.exe
 
   fedora-linux-bundle:
     runs-on: ubuntu-24.04
