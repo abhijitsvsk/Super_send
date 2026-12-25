@@ -39,32 +39,44 @@
       <Icon name="back" size={20} />
     </button>
 
-    <div class="avatar">
-      {#if peer}
-        <span>{deviceInitials(peer.display_name)}</span>
-        <span class="dot" class:online></span>
-      {:else}
-        <Icon name="phone" size={16} />
-      {/if}
-    </div>
+    {#if peer}
+      <button
+        type="button"
+        class="profile-trigger"
+        onclick={() => store.openPeerProfile(peer.node_id)}
+        title="View device profile"
+        aria-label={`View profile for ${peer.display_name}`}
+      >
+        <div class="avatar">
+          <span>{deviceInitials(peer.display_name)}</span>
+          <span class="dot" class:online></span>
+        </div>
 
-    <div class="meta">
-      <div class="title-row">
-        <h1>{store.activeTitle}</h1>
+        <div class="meta">
+          <div class="title-row">
+            <h1>{store.activeTitle}</h1>
+          </div>
+          <p class="subtitle tabular">
+            {#if online}
+              <span class="status-online">Online</span> · {platformLabel(peer.device_kind)} · tap for info
+            {:else}
+              Offline · last seen {formatRelativeTime(peer.last_seen_at)} · tap for info
+            {/if}
+          </p>
+        </div>
+      </button>
+    {:else}
+      <div class="avatar">
+        <Icon name="phone" size={16} />
       </div>
-      <p class="subtitle tabular">
-        {#if !peer}
-          Pair a device to start chatting
-        {:else if online}
-          <span class="status-online">Online</span> · {platformLabel(peer.device_kind)}
-          {#if peer.last_addrs[0]}
-            · {peer.last_addrs[0]}
-          {/if}
-        {:else}
-          Offline · last seen {formatRelativeTime(peer.last_seen_at)}
-        {/if}
-      </p>
-    </div>
+
+      <div class="meta">
+        <div class="title-row">
+          <h1>{store.activeTitle}</h1>
+        </div>
+        <p class="subtitle tabular">Pair a device to start chatting</p>
+      </div>
+    {/if}
   </div>
 
   <div class="right">
@@ -135,6 +147,24 @@
     gap: 10px;
     min-width: 0;
     flex: 1;
+  }
+
+  .profile-trigger {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+    border: none;
+    background: transparent;
+    padding: 4px 6px;
+    margin-left: -6px;
+    border-radius: var(--radius-sm);
+    text-align: left;
+    transition: background var(--t-fast) ease;
+  }
+  .profile-trigger:hover {
+    background: var(--bg-hover);
   }
 
   .avatar {

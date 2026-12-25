@@ -6,10 +6,6 @@
 
   let nameDraft = $state("");
   let savingName = $state(false);
-  let peerAddrDrafts = $state<Record<string, string>>({});
-  let confirmUnpair = $state<string | null>(null);
-
-  // Desktop -> Android local OTA push state
   let otaPeerId = $state("");
   let otaApkPath = $state("");
   let otaVerName = $state("1.0.0");
@@ -20,17 +16,10 @@
   $effect(() => {
     if (store.settingsOpen) {
       nameDraft = store.device?.display_name ?? "";
-      const addrs: Record<string, string> = {};
-      for (const p of store.peers) {
-        addrs[p.node_id] = p.last_addrs[0] ?? "";
-      }
-      peerAddrDrafts = addrs;
       if (!otaPeerId) {
         const android = store.peers.find((p) => p.device_kind.toLowerCase() === "android");
         otaPeerId = android?.node_id ?? store.peers[0]?.node_id ?? "";
       }
-    } else {
-      confirmUnpair = null;
     }
   });
 
@@ -46,33 +35,6 @@
       store.toast(`Rename failed: ${String(e)}`, "error");
     } finally {
       savingName = false;
-    }
-  }
-
-  async function updateAddr(peerId: string) {
-    const addr = (peerAddrDrafts[peerId] ?? "").trim();
-    if (!addr) return;
-    try {
-      await api.setPeerAddr(peerId, addr);
-      await api.syncPeer(peerId).catch(() => {});
-      await store.refreshPeers();
-      store.toast("Address updated & synced", "success", 2200);
-    } catch (e) {
-      store.toast(`Invalid address: ${String(e)}`, "error", 4000);
-    }
-  }
-
-  async function unpair(peerId: string) {
-    try {
-      await api.unpairPeer(peerId);
-      confirmUnpair = null;
-      if (store.activePeerId === peerId) {
-        await store.selectPeer(null);
-      }
-      await store.refreshPeers();
-      store.toast("Device unpaired", "success", 2200);
-    } catch (e) {
-      store.toast(`Unpair failed: ${String(e)}`, "error");
     }
   }
 
@@ -214,44 +176,19 @@
           {:else}
             <div class="peer-list">
               {#each store.peers as peer (peer.node_id)}
-                <div class="peer-card">
+                <button
+                  type="button"
+                  class="peer-card peer-link"
+                  onclick={() => store.openPeerProfile(peer.node_id)}
+                >
                   <div class="peer-top">
                     <div>
                       <strong>{peer.display_name}</strong>
-                      <span class="sub">{platformLabel(peer.device_kind)}</span>
+                      <span class="sub">{platformLabel(peer.device_kind)} · tap to view profile</span>
                     </div>
-                    {#if confirmUnpair === peer.node_id}
-                      <div class="confirm-row">
-                        <button type="button" class="danger-btn" onclick={() => unpair(peer.node_id)}>
-                          Remove
-                        </button>
-                        <button type="button" class="ghost-btn" onclick={() => (confirmUnpair = null)}>
-                          Cancel
-                        </button>
-                      </div>
-                    {:else}
-                      <button
-                        type="button"
-                        class="ghost-btn danger-text"
-                        onclick={() => (confirmUnpair = peer.node_id)}
-                      >
-                        Unpair
-                      </button>
-                    {/if}
+                    <span class="sub">›</span>
                   </div>
-                  <div class="addr-row">
-                    <input
-                      type="text"
-                      class="tabular"
-                      placeholder="192.168.1.10:42424"
-                      bind:value={peerAddrDrafts[peer.node_id]}
-                      aria-label={`Address for ${peer.display_name}`}
-                    />
-                    <button type="button" class="btn-secondary" onclick={() => updateAddr(peer.node_id)}>
-                      Update
-                    </button>
-                  </div>
-                </div>
+                </button>
               {/each}
             </div>
           {/if}
@@ -481,6 +418,16 @@
     gap: 8px;
   }
 
+  .peer-link {
+    width: 100%;
+    text-align: left;
+    transition: background var(--t-fast) ease, transform 110ms ease;
+  }
+  .peer-link:hover {
+    background: var(--bg-hover);
+    transform: translate(-1px, -1px);
+  }
+
   .peer-top {
     display: flex;
     justify-content: space-between;
@@ -496,15 +443,8 @@
     color: var(--ink-muted);
   }
 
-  .confirm-row {
-    display: flex;
-    gap: 4px;
-  }
-
   .btn-primary,
-  .btn-secondary,
-  .danger-btn,
-  .ghost-btn {
+  .btn-secondary {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -525,19 +465,6 @@
     border: 1px solid var(--border-strong);
     background: var(--bg-elevated);
     color: var(--ink);
-  }
-  .danger-btn {
-    border: none;
-    background: var(--status-error);
-    color: #ffffff;
-  }
-  .ghost-btn {
-    border: 1px solid var(--border);
-    background: transparent;
-    color: var(--ink-secondary);
-  }
-  .danger-text {
-    color: var(--status-error);
   }
 
   .ota-form {

@@ -66,6 +66,16 @@ class AppStore {
 
   pairingOpen = $state(false);
   settingsOpen = $state(false);
+  profilePeerId = $state<string | null>(null);
+
+  openPeerProfile(peerId: string) {
+    this.settingsOpen = false;
+    this.profilePeerId = peerId;
+  }
+
+  closePeerProfile() {
+    this.profilePeerId = null;
+  }
 
   toasts = $state<ToastItem[]>([]);
   private nextToastId = 1;
