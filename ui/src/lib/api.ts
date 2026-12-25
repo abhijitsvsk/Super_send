@@ -1,13 +1,15 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
-import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { isPreviewMode, mockApi } from "./mockApi";
 import type {
   AppVersionInfo,
   AttachmentRecord,
+  DesktopPrefs,
   DeviceInfo,
+  ExportChatResult,
   FilterTab,
   InboxEvent,
   MessageRecord,
@@ -16,6 +18,7 @@ import type {
   PeerRecord,
   PendingUpdateOffer,
   SharedItem,
+  StorageSettings,
 } from "./types";
 
 const tauriApi = {
@@ -82,6 +85,38 @@ const tauriApi = {
     listen<string>("engine-error", (ev) => cb(ev.payload)),
   onInboxEvent: (cb: (ev: InboxEvent) => void): Promise<UnlistenFn> =>
     listen<InboxEvent>("inbox-event", (ev) => cb(ev.payload)),
+  onStorageWarning: (cb: (msg: string) => void): Promise<UnlistenFn> =>
+    listen<string>("storage-warning", (ev) => cb(ev.payload)),
+
+  getStorageSettings: () => invoke<StorageSettings>("get_storage_settings"),
+  setDownloadDir: (path: string) => invoke<StorageSettings>("set_download_dir", { path }),
+  resetDownloadDir: () => invoke<StorageSettings>("reset_download_dir"),
+  openDownloadDir: () => invoke<void>("open_download_dir"),
+  pickAndroidSaveDir: () => invoke<StorageSettings>("pick_android_save_dir"),
+  getTempCacheSize: () => invoke<number>("get_temp_cache_size"),
+  clearTempCache: () => invoke<number>("clear_temp_cache"),
+  openBatterySettings: () => invoke<void>("open_battery_settings"),
+  getDesktopPrefs: () => invoke<DesktopPrefs>("get_desktop_prefs"),
+  setDesktopPrefs: (minimizeToTray: boolean, desktopNotifications: boolean) =>
+    invoke<DesktopPrefs>("set_desktop_prefs", { minimizeToTray, desktopNotifications }),
+  getOnboardingDone: () => invoke<boolean>("get_onboarding_done"),
+  completeOnboarding: () => invoke<void>("complete_onboarding"),
+  shouldSkipOnboardingFlag: () => invoke<boolean>("should_skip_onboarding_flag"),
+  exportChatHistory: (destPath?: string | null) =>
+    invoke<ExportChatResult>("export_chat_history", { destPath: destPath ?? null }),
+
+  pickFolder: async (): Promise<string | null> => {
+    const picked = await open({ multiple: false, directory: true });
+    return typeof picked === "string" ? picked : null;
+  },
+
+  pickExportJsonPath: async (): Promise<string | null> => {
+    const picked = await save({
+      defaultPath: "super-send-chats.json",
+      filters: [{ name: "JSON Backup", extensions: ["json"] }],
+    });
+    return typeof picked === "string" ? picked : null;
+  },
 
   pickFiles: async (multiple = true): Promise<string[]> => {
     const picked = await open({ multiple, directory: false });
@@ -98,9 +133,10 @@ const tauriApi = {
     return typeof picked === "string" ? picked : null;
   },
 
-  openLocalFile: (path: string) => openPath(path),
+  openLocalFile: (path: string, mimeType?: string | null) =>
+    invoke<void>("open_received_file", { path, mimeType: mimeType ?? null }),
   openExternalUrl: (url: string) => openUrl(url),
-  revealLocalFile: (path: string) => revealItemInDir(path),
+  revealLocalFile: (path: string) => invoke<void>("reveal_received_file", { path }),
 
   copyText: async (text: string): Promise<void> => {
     try {
@@ -119,7 +155,7 @@ const tauriApi = {
   },
 
   filePreviewUrl: (path: string | null): string | null => {
-    if (!path) return null;
+    if (!path || path.startsWith("content://")) return null;
     try {
       return convertFileSrc(path);
     } catch {

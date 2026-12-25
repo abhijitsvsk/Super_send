@@ -25,6 +25,7 @@ export const config = {
     {
       "tauri:options": {
         application: appBinary,
+        args: ["--no-tray"],
       },
     },
   ],

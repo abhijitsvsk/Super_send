@@ -3,4 +3,5 @@
   <external-path name="my_images" path="." />
   <cache-path name="my_cache_images" path="." />
   <files-path name="shared_incoming" path="shared_incoming/" />
+  <external-files-path name="downloads" path="Download/" />
 </paths>

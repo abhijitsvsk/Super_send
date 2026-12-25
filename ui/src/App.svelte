@@ -8,6 +8,7 @@
   import MessageList from "./components/MessageList.svelte";
   import Composer from "./components/Composer.svelte";
   import PairingModal from "./components/PairingModal.svelte";
+  import OnboardingModal from "./components/OnboardingModal.svelte";
   import SettingsDrawer from "./components/SettingsDrawer.svelte";
   import PeerProfileDrawer from "./components/PeerProfileDrawer.svelte";
   import ToastHost from "./components/ToastHost.svelte";
@@ -66,7 +67,7 @@
     {/if}
   </main>
 {:else}
-  <div class="shell" class:mobile-chat-open={store.mobileChatOpen} inert={store.pairingOpen || store.settingsOpen || Boolean(store.profilePeerId)}>
+  <div class="shell" class:mobile-chat-open={store.mobileChatOpen} inert={store.onboardingOpen || store.pairingOpen || store.settingsOpen || Boolean(store.profilePeerId)}>
     <div class="pane-list">
       <Sidebar />
     </div>
@@ -108,6 +109,7 @@
     </div>
   {/if}
 
+  <OnboardingModal />
   <PairingModal />
   <SettingsDrawer />
   <PeerProfileDrawer />

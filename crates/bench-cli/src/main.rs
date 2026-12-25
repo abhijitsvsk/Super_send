@@ -243,6 +243,7 @@ async fn run_test_peer(
     cfg.listen_port = listen_port;
     cfg.enable_mdns = false;
     cfg.beacon_port = None;
+    cfg.enable_gateway_fallback = false;
     cfg.auto_accept_paired = true;
 
     let key_path = cfg.key_fallback_path();

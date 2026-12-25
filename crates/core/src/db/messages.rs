@@ -298,6 +298,76 @@ impl Database {
         Ok(())
     }
 
+    /// Records a persisted Android SAF document URI for an exported attachment.
+    pub async fn insert_persisted_uri(&self, attachment_id: &str, content_uri: &str) -> Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO persisted_uris (attachment_id, content_uri, created_at) VALUES (?, ?, ?)",
+        )
+        .bind(attachment_id)
+        .bind(content_uri)
+        .bind(now)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// Returns `true` if `path` matches a stored attachment `local_path` or persisted SAF URI.
+    pub async fn has_attachment_path(&self, path: &str) -> Result<bool> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM attachments WHERE local_path = ?
+             UNION ALL
+             SELECT 1 FROM persisted_uris WHERE content_uri = ?
+             LIMIT 1",
+        )
+        .bind(path)
+        .bind(path)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(row.is_some())
+    }
+
+    /// Returns distinct parent directories of all local (non-`content://`) attachment paths
+    /// so Tauri can keep old files previewable after the user switches save folders.
+    pub async fn list_attachment_dirs(&self) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT local_path FROM attachments
+             WHERE local_path IS NOT NULL AND local_path != '' AND local_path NOT LIKE 'content://%'",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        let mut dirs = std::collections::BTreeSet::new();
+        for (raw,) in rows {
+            let p = std::path::Path::new(&raw);
+            if let Some(parent) = p.parent() {
+                let s = parent.to_string_lossy().to_string();
+                if !s.is_empty() {
+                    dirs.insert(s);
+                }
+            }
+        }
+        Ok(dirs.into_iter().collect())
+    }
+
+    /// Exports all messages across all chats in chronological order, stripping raw `thumb_bytes`
+    /// so offline JSON backups stay compact and readable.
+    pub async fn list_all_messages_for_export(&self) -> Result<Vec<MessageRecord>> {
+        let rows: Vec<MessageRow> = sqlx::query_as(
+            "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
+             FROM messages
+             ORDER BY created_at ASC, seq ASC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        let mut msgs = self.hydrate_messages(rows).await?;
+        for m in &mut msgs {
+            for att in &mut m.attachments {
+                att.thumb_bytes = None;
+            }
+        }
+        Ok(msgs)
+    }
+
     /// Loads recent messages for a conversation (`peer_id`) filtered by UI tab:
     /// `"all"`, `"links"`, `"files"`, or `"media"`.
     pub async fn list_messages_tab(
@@ -312,7 +382,7 @@ impl Database {
                     "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
                      FROM messages
                      WHERE peer_id = ? AND (kind = 'url' OR (extracted_urls IS NOT NULL AND extracted_urls != '[]'))
-                     ORDER BY created_at DESC LIMIT ?",
+                     ORDER BY created_at DESC, seq DESC LIMIT ?",
                 )
                 .bind(peer_id)
                 .bind(limit)
@@ -324,7 +394,7 @@ impl Database {
                     "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
                      FROM messages
                      WHERE peer_id = ? AND kind IN ('file', 'archive')
-                     ORDER BY created_at DESC LIMIT ?",
+                     ORDER BY created_at DESC, seq DESC LIMIT ?",
                 )
                 .bind(peer_id)
                 .bind(limit)
@@ -336,7 +406,7 @@ impl Database {
                     "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
                      FROM messages
                      WHERE peer_id = ? AND kind IN ('image', 'video')
-                     ORDER BY created_at DESC LIMIT ?",
+                     ORDER BY created_at DESC, seq DESC LIMIT ?",
                 )
                 .bind(peer_id)
                 .bind(limit)
@@ -348,7 +418,7 @@ impl Database {
                     "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
                      FROM messages
                      WHERE peer_id = ?
-                     ORDER BY created_at DESC LIMIT ?",
+                     ORDER BY created_at DESC, seq DESC LIMIT ?",
                 )
                 .bind(peer_id)
                 .bind(limit)
@@ -460,7 +530,7 @@ impl Database {
             sqlx::query_as(
                 "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
                  FROM messages WHERE peer_id = ? AND kind = ?
-                 ORDER BY created_at DESC LIMIT ?",
+                 ORDER BY created_at DESC, seq DESC LIMIT ?",
             )
             .bind(peer_id)
             .bind(kind)
@@ -471,7 +541,7 @@ impl Database {
             sqlx::query_as(
                 "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
                  FROM messages WHERE peer_id = ?
-                 ORDER BY created_at DESC LIMIT ?",
+                 ORDER BY created_at DESC, seq DESC LIMIT ?",
             )
             .bind(peer_id)
             .bind(limit)

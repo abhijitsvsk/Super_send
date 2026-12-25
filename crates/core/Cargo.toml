@@ -28,7 +28,7 @@ ulid.workspace = true
 url.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-keyring = "3"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 
 [dev-dependencies]
 tempfile = "3"

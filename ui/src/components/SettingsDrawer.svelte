@@ -2,26 +2,153 @@
   import Icon from "./Icon.svelte";
   import { store } from "../lib/store.svelte";
   import { api } from "../lib/api";
-  import { platformLabel, shortNodeId } from "../lib/format";
+  import { formatBytes, platformLabel, shortNodeId } from "../lib/format";
+  import { isPreviewMode } from "../lib/mockApi";
 
   let nameDraft = $state("");
   let savingName = $state(false);
+  let pickingFolder = $state(false);
+  let tempCacheBytes = $state(0);
+  let clearingCache = $state(false);
+  let autostartEnabled = $state(false);
+  let togglingAutostart = $state(false);
+  let exportingChats = $state(false);
   let otaPeerId = $state("");
   let otaApkPath = $state("");
   let otaVerName = $state("1.0.0");
-  let otaVerCode = $state("1004");
+  let otaVerCode = $state("1008");
   let otaAbi = $state("arm64-v8a");
   let otaSending = $state(false);
 
   $effect(() => {
     if (store.settingsOpen) {
       nameDraft = store.device?.display_name ?? "";
+      void store.refreshStorageSettings();
+      if (store.isAndroid) {
+        void api.getTempCacheSize().then((b) => (tempCacheBytes = b)).catch(() => {});
+      } else if (!isPreviewMode()) {
+        void import("@tauri-apps/plugin-autostart")
+          .then((m) => m.isEnabled())
+          .then((on) => (autostartEnabled = on))
+          .catch(() => {});
+      }
       if (!otaPeerId) {
         const android = store.peers.find((p) => p.device_kind.toLowerCase() === "android");
         otaPeerId = android?.node_id ?? store.peers[0]?.node_id ?? "";
       }
     }
   });
+
+  async function chooseSaveFolder() {
+    pickingFolder = true;
+    try {
+      if (store.isAndroid) {
+        store.storageSettings = await api.pickAndroidSaveDir();
+        if (store.storageSettings.is_custom) {
+          store.toast(`Saving new files to ${store.storageSettings.android_tree_label ?? "chosen folder"}`, "success", 2500);
+        }
+      } else {
+        const picked = await api.pickFolder();
+        if (picked) {
+          store.storageSettings = await api.setDownloadDir(picked);
+          store.toast("Save folder updated", "success", 2200);
+        }
+      }
+    } catch (e) {
+      store.toast(`Folder error: ${String(e)}`, "error", 4000);
+    } finally {
+      pickingFolder = false;
+    }
+  }
+
+  async function resetSaveFolder() {
+    try {
+      store.storageSettings = await api.resetDownloadDir();
+      store.toast("Save folder reset to default", "success", 2200);
+    } catch (e) {
+      store.toast(`Reset failed: ${String(e)}`, "error");
+    }
+  }
+
+  async function openSaveFolder() {
+    try {
+      await api.openDownloadDir();
+    } catch (e) {
+      store.toast(`Could not open folder: ${String(e)}`, "error");
+    }
+  }
+
+  async function clearCache() {
+    clearingCache = true;
+    try {
+      const freed = await api.clearTempCache();
+      tempCacheBytes = await api.getTempCacheSize().catch(() => 0);
+      store.toast(`Cleared ${formatBytes(freed)} of temp files`, "success", 2500);
+    } catch (e) {
+      store.toast(`Clear failed: ${String(e)}`, "error");
+    } finally {
+      clearingCache = false;
+    }
+  }
+
+  async function toggleDesktopPref(key: "minimize_to_tray" | "desktop_notifications", value: boolean) {
+    const nextTray = key === "minimize_to_tray" ? value : store.desktopPrefs.minimize_to_tray;
+    const nextNotif = key === "desktop_notifications" ? value : store.desktopPrefs.desktop_notifications;
+    try {
+      store.desktopPrefs = await api.setDesktopPrefs(nextTray, nextNotif);
+    } catch (e) {
+      store.toast(`Could not save preference: ${String(e)}`, "error");
+    }
+  }
+
+  async function toggleAutostart(next: boolean) {
+    if (isPreviewMode()) {
+      autostartEnabled = next;
+      return;
+    }
+    togglingAutostart = true;
+    try {
+      const mod = await import("@tauri-apps/plugin-autostart");
+      if (next) {
+        await mod.enable();
+      } else {
+        await mod.disable();
+      }
+      autostartEnabled = await mod.isEnabled();
+      store.toast(autostartEnabled ? "Will start automatically on sign-in" : "Autostart turned off", "success", 2200);
+    } catch (e) {
+      store.toast(`Autostart error: ${String(e)}`, "error");
+    } finally {
+      togglingAutostart = false;
+    }
+  }
+
+  async function openBattery() {
+    try {
+      await api.openBatterySettings();
+    } catch (e) {
+      store.toast(`Could not open battery settings: ${String(e)}`, "error");
+    }
+  }
+
+  async function exportChats() {
+    exportingChats = true;
+    try {
+      let destPath: string | null = null;
+      if (!store.isAndroid) {
+        destPath = await api.pickExportJsonPath();
+        if (!destPath) return;
+      }
+      const res = await api.exportChatHistory(destPath);
+      if (res.saved) {
+        store.toast(`Exported ${res.count} messages to JSON`, "success", 2800);
+      }
+    } catch (e) {
+      store.toast(`Export failed: ${String(e)}`, "error", 4000);
+    } finally {
+      exportingChats = false;
+    }
+  }
 
   async function saveDeviceName() {
     const trimmed = nameDraft.trim();
@@ -155,6 +282,93 @@
           {/if}
         </section>
 
+        <!-- Save Location -->
+        <section>
+          <h3>Save Location</h3>
+          <div class="storage-card">
+            <div class="storage-path tabular">
+              {#if store.isAndroid}
+                {store.storageSettings?.android_tree_label ?? "App Downloads (default)"}
+              {:else}
+                {store.storageSettings?.download_dir ?? "Default Downloads/SuperSend"}
+              {/if}
+            </div>
+            <div class="btn-wrap">
+              <button type="button" class="btn-secondary" disabled={pickingFolder} onclick={chooseSaveFolder}>
+                <Icon name="folder" size={14} />
+                {pickingFolder ? "Opening…" : store.isAndroid ? "Choose Folder" : "Change Folder"}
+              </button>
+              {#if !store.isAndroid}
+                <button type="button" class="btn-secondary" onclick={openSaveFolder}>
+                  Open Folder
+                </button>
+              {/if}
+              {#if store.storageSettings?.is_custom}
+                <button type="button" class="btn-secondary" onclick={resetSaveFolder}>
+                  Reset to Default
+                </button>
+              {/if}
+            </div>
+            <p class="muted">Changing folders only applies to new received files. Existing files stay where they are.</p>
+            {#if store.storageSettings?.is_cross_drive && !store.isAndroid}
+              <p class="warn-note">Cross-drive Windows save: files are saved here and a copy is kept inside app data.</p>
+            {/if}
+          </div>
+        </section>
+
+        <!-- Background & Notifications -->
+        <section>
+          <h3>{store.isAndroid ? "Battery & Storage" : "Background & Notifications"}</h3>
+          {#if store.isAndroid}
+            <div class="stack-col">
+              <button type="button" class="btn-secondary full-btn" onclick={openBattery}>
+                <Icon name="shield" size={14} />
+                Allow Unrestricted Battery
+              </button>
+              <button type="button" class="btn-secondary full-btn" disabled={clearingCache} onclick={clearCache}>
+                {clearingCache ? "Clearing…" : `Clear Temp Cache (${formatBytes(tempCacheBytes)})`}
+              </button>
+            </div>
+          {:else}
+            <div class="toggle-list">
+              <label class="toggle-row">
+                <span>Keep running in system tray when closed</span>
+                <input
+                  type="checkbox"
+                  checked={store.desktopPrefs.minimize_to_tray}
+                  onchange={(e) => void toggleDesktopPref("minimize_to_tray", e.currentTarget.checked)}
+                />
+              </label>
+              <label class="toggle-row">
+                <span>Desktop notifications when unfocused</span>
+                <input
+                  type="checkbox"
+                  checked={store.desktopPrefs.desktop_notifications}
+                  onchange={(e) => void toggleDesktopPref("desktop_notifications", e.currentTarget.checked)}
+                />
+              </label>
+              <label class="toggle-row">
+                <span>Start with system (minimized)</span>
+                <input
+                  type="checkbox"
+                  checked={autostartEnabled}
+                  disabled={togglingAutostart}
+                  onchange={(e) => void toggleAutostart(e.currentTarget.checked)}
+                />
+              </label>
+            </div>
+          {/if}
+        </section>
+
+        <!-- Backup & Export -->
+        <section>
+          <h3>Backup</h3>
+          <button type="button" class="btn-secondary full-btn" disabled={exportingChats} onclick={exportChats}>
+            <Icon name="download" size={14} />
+            {exportingChats ? "Exporting…" : "Export Chat History (.json)"}
+          </button>
+        </section>
+
         <!-- Paired Devices -->
         <section>
           <div class="sec-head">
@@ -218,7 +432,7 @@
               </div>
               <div class="grid-3">
                 <input type="text" bind:value={otaVerName} placeholder="1.0.0" aria-label="Version name" />
-                <input type="text" class="tabular" bind:value={otaVerCode} placeholder="1004" aria-label="Version code" />
+                <input type="text" class="tabular" bind:value={otaVerCode} placeholder="1008" aria-label="Version code" />
                 <select bind:value={otaAbi} aria-label="ABI">
                   <option value="arm64-v8a">arm64-v8a</option>
                   <option value="universal">universal</option>
@@ -478,6 +692,70 @@
     display: grid;
     grid-template-columns: 1fr 1fr 1.1fr;
     gap: 6px;
+  }
+
+  .storage-card {
+    padding: 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .storage-path {
+    font-size: 12px;
+    font-weight: 600;
+    word-break: break-all;
+  }
+
+  .btn-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .warn-note {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--accent);
+  }
+
+  .stack-col {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .full-btn {
+    width: 100%;
+  }
+
+  .toggle-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+
+  .toggle-row input[type="checkbox"] {
+    flex: 0 0 auto;
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent);
   }
 
   .muted {

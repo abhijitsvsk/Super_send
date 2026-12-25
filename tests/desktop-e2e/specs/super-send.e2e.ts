@@ -87,9 +87,24 @@ describe("Super Send real desktop E2E (WebView2/WebKitGTK + real Rust core)", ()
   });
 
   it("boots real Rust engine, pairs with live companion peer, chats, and runs diagnostics", async () => {
-    // 1. Wait for engine startup (splash clears).
+    // 1. Wait for engine startup (splash clears). Handle 3-step first-run onboarding on clean profiles.
+    const onboardingDialog = await $("[aria-label='First-run setup']");
     const pairBtn = await $("button*=Pair Device");
-    await pairBtn.waitForExist({ timeout: 20000 });
+    await browser.waitUntil(
+      async () => (await onboardingDialog.isExisting()) || (await pairBtn.isExisting()),
+      { timeout: 20000, timeoutMsg: "Neither onboarding nor Pair Device appeared after splash" },
+    );
+    if (await onboardingDialog.isExisting()) {
+      const nameInput = await $("input[aria-label='Setup device name']");
+      await nameInput.waitForExist({ timeout: 5000 });
+      await (await $("button*=Next")).click();
+      await (await $("h2*=Choose save folder")).waitForExist({ timeout: 5000 });
+      await (await $("button*=Next")).click();
+      await (await $("h2*=Pair your first device")).waitForExist({ timeout: 5000 });
+      await (await $("button=Skip")).click();
+      await onboardingDialog.waitForExist({ reverse: true, timeout: 5000 });
+    }
+    await pairBtn.waitForExist({ timeout: 10000 });
     await pairBtn.click();
 
     // 2. Switch to Scan / Paste Ticket tab and paste the live companion ticket.

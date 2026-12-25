@@ -64,6 +64,14 @@ impl Database {
         Ok(())
     }
 
+    pub async fn delete_setting(&self, key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Persists an authorized OTA APK blob grant for a trusted peer so pulls survive
     /// sender restarts and >24h delays.
     pub async fn grant_update_blob(&self, peer_id: &str, blake3_hash: &str) -> Result<()> {

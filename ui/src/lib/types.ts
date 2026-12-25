@@ -126,3 +126,24 @@ export interface PairResult {
   peer: PeerRecord;
   sas: string;
 }
+
+export interface StorageSettings {
+  download_dir: string;
+  default_download_dir: string;
+  is_custom: boolean;
+  is_cross_drive: boolean;
+  android_tree_uri: string | null;
+  android_tree_label: string | null;
+}
+
+export interface DesktopPrefs {
+  minimize_to_tray: boolean;
+  desktop_notifications: boolean;
+}
+
+export interface ExportChatResult {
+  saved: boolean;
+  cancelled: boolean;
+  count: number;
+  path: string | null;
+}

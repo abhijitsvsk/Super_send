@@ -28,7 +28,7 @@
   // Desktop -> Android local OTA push state
   let otaApkPath = $state("");
   let otaVerName = $state("1.0.0");
-  let otaVerCode = $state("1007");
+  let otaVerCode = $state("1008");
   let otaAbi = $state("arm64-v8a");
   let otaSending = $state(false);
 
@@ -326,7 +326,7 @@
               </div>
               <div class="grid-3">
                 <input type="text" bind:value={otaVerName} placeholder="1.0.0" aria-label="Version name" />
-                <input type="text" class="tabular" bind:value={otaVerCode} placeholder="1004" aria-label="Version code" />
+                <input type="text" class="tabular" bind:value={otaVerCode} placeholder="1008" aria-label="Version code" />
                 <select bind:value={otaAbi} aria-label="ABI">
                   <option value="arm64-v8a">arm64-v8a</option>
                   <option value="universal">universal</option>

@@ -38,6 +38,11 @@
 -keep class dev.localinbox.app.TransferStateArgs { *; }
 -keep class dev.localinbox.app.StageUriArgs { *; }
 -keep class dev.localinbox.app.InstallApkArgs { *; }
+-keep class dev.localinbox.app.OpenSavedUriArgs { *; }
+-keep class dev.localinbox.app.PickSaveDirArgs { *; }
+-keep class dev.localinbox.app.ReleaseSaveDirArgs { *; }
+-keep class dev.localinbox.app.ExportToTreeUriArgs { *; }
+-keep class dev.localinbox.app.ExportJsonArgs { *; }
 -keep class dev.localinbox.app.TransferForegroundService { *; }
 -keep class dev.localinbox.app.UpdateInstallReceiver { *; }
 

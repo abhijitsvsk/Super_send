@@ -5,12 +5,15 @@ use local_inbox_core::config::CoreConfig;
 use local_inbox_core::db::messages::MessageRecord;
 use local_inbox_core::db::peers::PeerRecord;
 use local_inbox_core::net::hotspot::detect_default_gateways;
+use local_inbox_core::security::sanitize::strip_windows_verbatim;
 use local_inbox_core::transfer::progress::InboxEvent;
 use local_inbox_core::transfer::service::InboxService;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 use tokio::sync::RwLock;
 
 #[cfg(not(target_os = "android"))]
@@ -53,6 +56,126 @@ pub struct PendingUpdateOffer {
 struct AppState {
     service: Arc<RwLock<Option<InboxService>>>,
     pending_update: Arc<RwLock<Option<PendingUpdateOffer>>>,
+    minimize_to_tray: Arc<AtomicBool>,
+    desktop_notifications: Arc<AtomicBool>,
+    is_quitting: Arc<AtomicBool>,
+    no_tray: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StorageSettings {
+    download_dir: String,
+    default_download_dir: String,
+    is_custom: bool,
+    is_cross_drive: bool,
+    android_tree_uri: Option<String>,
+    android_tree_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DesktopPrefs {
+    minimize_to_tray: bool,
+    desktop_notifications: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ExportChatResult {
+    saved: bool,
+    cancelled: bool,
+    count: usize,
+    path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ChatExportEnvelope {
+    app: String,
+    version: String,
+    exported_at: i64,
+    device_node_id: String,
+    device_name: String,
+    peers: Vec<PeerRecord>,
+    messages: Vec<MessageRecord>,
+}
+
+fn is_cross_drive(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let prefix = |p: &Path| -> Option<String> {
+            let s = strip_windows_verbatim(p).to_string_lossy().to_ascii_uppercase();
+            if s.len() >= 2 && s.as_bytes()[1] == b':' {
+                Some(s[..2].to_string())
+            } else {
+                None
+            }
+        };
+        if let (Some(pa), Some(pb)) = (prefix(a), prefix(b)) {
+            return pa != pb;
+        }
+    }
+    let _ = (a, b);
+    false
+}
+
+async fn build_storage_settings(
+    app: &tauri::AppHandle,
+    svc: &InboxService,
+) -> Result<StorageSettings, String> {
+    let dl = svc.download_dir();
+    let default_dl = svc.default_download_dir();
+    let data_dir = app
+        .path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| svc.config().data_dir.clone());
+    let android_tree_uri = svc
+        .db()
+        .get_setting("android_save_tree_uri")
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let android_tree_label = svc
+        .db()
+        .get_setting("android_save_tree_label")
+        .await
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let is_custom = if cfg!(target_os = "android") {
+        android_tree_uri.is_some()
+    } else {
+        dl != default_dl
+    };
+    Ok(StorageSettings {
+        download_dir: dl.to_string_lossy().to_string(),
+        default_download_dir: default_dl.to_string_lossy().to_string(),
+        is_custom,
+        is_cross_drive: is_cross_drive(&dl, &data_dir),
+        android_tree_uri,
+        android_tree_label,
+    })
+}
+
+async fn verify_allowed_local_path(svc: &InboxService, raw_path: &str) -> Result<PathBuf, String> {
+    if svc.db().has_attachment_path(raw_path).await.unwrap_or(false) {
+        return Ok(PathBuf::from(raw_path));
+    }
+    let target = std::fs::canonicalize(raw_path).map_err(|e| format!("file not found: {e}"))?;
+    let mut allowed_roots = vec![svc.download_dir(), svc.default_download_dir()];
+    if let Ok(dirs) = svc.db().list_attachment_dirs().await {
+        allowed_roots.extend(dirs.into_iter().map(PathBuf::from));
+    }
+    for root in allowed_roots {
+        if let Ok(canon_root) = std::fs::canonicalize(&root) {
+            if target.starts_with(&canon_root) {
+                return Ok(strip_windows_verbatim(&target));
+            }
+        }
+    }
+    Err("Refusing to open path outside Super Send folders".to_string())
+}
+
+fn has_cli_flag(flag: &str) -> bool {
+    std::env::args().any(|a| a == flag)
 }
 
 async fn require_service(state: &AppState) -> Result<InboxService, String> {
@@ -449,6 +572,352 @@ async fn offer_android_update(
 }
 
 #[tauri::command]
+async fn get_storage_settings(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<StorageSettings, String> {
+    let svc = require_service(&state).await?;
+    build_storage_settings(&app, &svc).await
+}
+
+#[tauri::command]
+async fn set_download_dir(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<StorageSettings, String> {
+    let svc = require_service(&state).await?;
+    let saved = svc
+        .set_download_dir(Path::new(&path))
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = app.asset_protocol_scope().allow_directory(&saved, true);
+    build_storage_settings(&app, &svc).await
+}
+
+#[tauri::command]
+async fn reset_download_dir(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<StorageSettings, String> {
+    let svc = require_service(&state).await?;
+    #[cfg(target_os = "android")]
+    {
+        let prev = svc
+            .db()
+            .get_setting("android_save_tree_uri")
+            .await
+            .ok()
+            .flatten();
+        if let Some(ref uri) = prev {
+            let bridge = app
+                .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+                .inner()
+                .clone();
+            let _ = bridge.release_save_directory(Some(uri)).await;
+        }
+        let _ = svc.db().delete_setting("android_save_tree_uri").await;
+        let _ = svc.db().delete_setting("android_save_tree_label").await;
+    }
+    let default_dir = svc.reset_download_dir().await.map_err(|e| e.to_string())?;
+    let _ = app.asset_protocol_scope().allow_directory(&default_dir, true);
+    build_storage_settings(&app, &svc).await
+}
+
+#[tauri::command]
+async fn open_download_dir(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let svc = require_service(&state).await?;
+    let dir = svc.download_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    app.opener()
+        .open_path(dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pick_android_save_dir(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<StorageSettings, String> {
+    let svc = require_service(&state).await?;
+    #[cfg(target_os = "android")]
+    {
+        let prev = svc
+            .db()
+            .get_setting("android_save_tree_uri")
+            .await
+            .ok()
+            .flatten();
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        let picked = bridge.pick_save_directory(prev.as_deref()).await?;
+        if !picked.cancelled {
+            if let Some(uri) = picked.tree_uri {
+                let label = picked
+                    .label
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Custom Folder".to_string());
+                svc.db()
+                    .set_setting("android_save_tree_uri", &uri)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                svc.db()
+                    .set_setting("android_save_tree_label", &label)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        return build_storage_settings(&app, &svc).await;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        build_storage_settings(&app, &svc).await
+    }
+}
+
+#[tauri::command]
+async fn open_received_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    mime_type: Option<String>,
+) -> Result<(), String> {
+    let svc = require_service(&state).await?;
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Empty file path".to_string());
+    }
+    #[cfg(target_os = "android")]
+    {
+        if !trimmed.starts_with("content://") {
+            verify_allowed_local_path(&svc, trimmed).await?;
+        }
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        return bridge.open_saved_uri(trimmed, mime_type.as_deref()).await;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = mime_type;
+        let allowed = verify_allowed_local_path(&svc, trimmed).await?;
+        app.opener()
+            .open_path(allowed.to_string_lossy().to_string(), None::<&str>)
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+async fn reveal_received_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    let svc = require_service(&state).await?;
+    #[cfg(not(target_os = "android"))]
+    {
+        let allowed = verify_allowed_local_path(&svc, path.trim()).await?;
+        return app
+            .opener()
+            .reveal_item_in_dir(allowed)
+            .map_err(|e| e.to_string());
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, svc, path);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn get_temp_cache_size(app: tauri::AppHandle) -> Result<u64, String> {
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        return bridge.get_temp_cache_size().await;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(0)
+    }
+}
+
+#[tauri::command]
+async fn clear_temp_cache(app: tauri::AppHandle) -> Result<u64, String> {
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        return bridge.clear_temp_cache().await;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(0)
+    }
+}
+
+#[tauri::command]
+async fn open_battery_settings(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        return bridge.open_battery_settings().await;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn get_desktop_prefs(state: State<'_, AppState>) -> Result<DesktopPrefs, String> {
+    Ok(DesktopPrefs {
+        minimize_to_tray: state.minimize_to_tray.load(Ordering::SeqCst),
+        desktop_notifications: state.desktop_notifications.load(Ordering::SeqCst),
+    })
+}
+
+#[tauri::command]
+async fn set_desktop_prefs(
+    state: State<'_, AppState>,
+    minimize_to_tray: bool,
+    desktop_notifications: bool,
+) -> Result<DesktopPrefs, String> {
+    let svc = require_service(&state).await?;
+    svc.db()
+        .set_setting("minimize_to_tray", if minimize_to_tray { "1" } else { "0" })
+        .await
+        .map_err(|e| e.to_string())?;
+    svc.db()
+        .set_setting(
+            "desktop_notifications",
+            if desktop_notifications { "1" } else { "0" },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    state.minimize_to_tray.store(minimize_to_tray, Ordering::SeqCst);
+    state
+        .desktop_notifications
+        .store(desktop_notifications, Ordering::SeqCst);
+    Ok(DesktopPrefs {
+        minimize_to_tray,
+        desktop_notifications,
+    })
+}
+
+#[tauri::command]
+async fn get_onboarding_done(state: State<'_, AppState>) -> Result<bool, String> {
+    let svc = require_service(&state).await?;
+    let val = svc
+        .db()
+        .get_setting("onboarding_done")
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(val.as_deref() == Some("1"))
+}
+
+#[tauri::command]
+async fn complete_onboarding(state: State<'_, AppState>) -> Result<(), String> {
+    let svc = require_service(&state).await?;
+    svc.db()
+        .set_setting("onboarding_done", "1")
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn should_skip_onboarding_flag() -> Result<bool, String> {
+    Ok(has_cli_flag("--skip-onboarding"))
+}
+
+#[tauri::command]
+async fn export_chat_history(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    dest_path: Option<String>,
+) -> Result<ExportChatResult, String> {
+    let svc = require_service(&state).await?;
+    let peers = svc
+        .db()
+        .list_trusted_peers()
+        .await
+        .map_err(|e| e.to_string())?;
+    let messages = svc
+        .db()
+        .list_all_messages_for_export()
+        .await
+        .map_err(|e| e.to_string())?;
+    let count = messages.len();
+    let envelope = ChatExportEnvelope {
+        app: "Super Send".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        exported_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+        device_node_id: svc.node_id().to_string(),
+        device_name: svc.display_name(),
+        peers,
+        messages,
+    };
+    let json = serde_json::to_string_pretty(&envelope).map_err(|e| e.to_string())?;
+
+    #[cfg(target_os = "android")]
+    {
+        let _ = dest_path;
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        let res = bridge
+            .export_json_document("super-send-chats.json", &json)
+            .await?;
+        return Ok(ExportChatResult {
+            saved: res.saved,
+            cancelled: res.cancelled,
+            count,
+            path: res.uri,
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        let Some(target) = dest_path.filter(|s| !s.trim().is_empty()) else {
+            return Ok(ExportChatResult {
+                saved: false,
+                cancelled: true,
+                count,
+                path: None,
+            });
+        };
+        std::fs::write(&target, json.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(ExportChatResult {
+            saved: true,
+            cancelled: false,
+            count,
+            path: Some(target),
+        })
+    }
+}
+
+#[tauri::command]
 async fn install_pending_update(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -493,16 +962,24 @@ async fn install_pending_update(
 pub fn run() {
     tracing_subscriber::fmt().with_env_filter("info").try_init().ok();
 
+    let no_tray = has_cli_flag("--no-tray");
+    let start_hidden = has_cli_flag("--hidden");
+
     let builder = tauri::Builder::default();
     #[cfg(not(target_os = "android"))]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        use tauri::Manager;
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
-        }
-    }));
+    let builder = builder
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
+        .plugin(tauri_plugin_notification::init());
     let builder = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -515,12 +992,87 @@ pub fn run() {
     let app_state = AppState {
         service: Arc::new(RwLock::new(None)),
         pending_update: Arc::new(RwLock::new(None)),
+        minimize_to_tray: Arc::new(AtomicBool::new(true)),
+        desktop_notifications: Arc::new(AtomicBool::new(true)),
+        is_quitting: Arc::new(AtomicBool::new(false)),
+        no_tray,
     };
 
+    let close_state = app_state.clone();
     builder
         .manage(app_state.clone())
+        .on_window_event(move |window, event| {
+            #[cfg(not(target_os = "android"))]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !close_state.no_tray
+                    && !close_state.is_quitting.load(Ordering::SeqCst)
+                    && close_state.minimize_to_tray.load(Ordering::SeqCst)
+                    && window.label() == "main"
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+            #[cfg(target_os = "android")]
+            let _ = (window, event, &close_state);
+        })
         .setup(move |app| {
             let handle = app.handle().clone();
+
+            #[cfg(not(target_os = "android"))]
+            {
+                if start_hidden && !no_tray {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.hide();
+                    }
+                }
+                if !no_tray {
+                    use tauri::menu::{Menu, MenuItem};
+                    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+                    let open_item = MenuItem::with_id(app, "open", "Open Super Send", true, None::<&str>)?;
+                    let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+                    let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+                    let quit_flag = app_state.is_quitting.clone();
+                    let mut tray_builder = TrayIconBuilder::new()
+                        .tooltip("Super Send")
+                        .menu(&menu)
+                        .on_menu_event(move |app_h, ev| match ev.id.as_ref() {
+                            "open" => {
+                                if let Some(win) = app_h.get_webview_window("main") {
+                                    let _ = win.unminimize();
+                                    let _ = win.show();
+                                    let _ = win.set_focus();
+                                }
+                            }
+                            "quit" => {
+                                quit_flag.store(true, Ordering::SeqCst);
+                                app_h.exit(0);
+                            }
+                            _ => {}
+                        })
+                        .on_tray_icon_event(|tray, ev| {
+                            if let TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                ..
+                            } = ev
+                            {
+                                let app_h = tray.app_handle();
+                                if let Some(win) = app_h.get_webview_window("main") {
+                                    let _ = win.unminimize();
+                                    let _ = win.show();
+                                    let _ = win.set_focus();
+                                }
+                            }
+                        });
+                    if let Some(icon) = app.default_window_icon() {
+                        tray_builder = tray_builder.icon(icon.clone());
+                    }
+                    let _ = tray_builder.build(app)?;
+                }
+            }
+            #[cfg(target_os = "android")]
+            let _ = (start_hidden, no_tray);
             let device_name = if cfg!(target_os = "windows") {
                 "Laptop · Windows"
             } else if cfg!(target_os = "android") {
@@ -580,6 +1132,63 @@ pub fn run() {
                         return;
                     }
                 };
+
+                // Allow Tauri asset protocol to preview files in active download_dir + legacy dirs.
+                let active_dl = service.download_dir();
+                let _ = handle.asset_protocol_scope().allow_directory(&active_dl, true);
+                let _ = handle
+                    .asset_protocol_scope()
+                    .allow_directory(&service.default_download_dir(), true);
+                if let Ok(old_dirs) = service.db().list_attachment_dirs().await {
+                    for d in old_dirs {
+                        let _ = handle.asset_protocol_scope().allow_directory(Path::new(&d), true);
+                    }
+                }
+
+                // Load persisted desktop tray / notification prefs.
+                if let Ok(Some(v)) = service.db().get_setting("minimize_to_tray").await {
+                    state_bg
+                        .minimize_to_tray
+                        .store(v != "0", Ordering::SeqCst);
+                }
+                if let Ok(Some(v)) = service.db().get_setting("desktop_notifications").await {
+                    state_bg
+                        .desktop_notifications
+                        .store(v != "0", Ordering::SeqCst);
+                }
+
+                // Register Android SAF export hook for Option B custom folder picker.
+                #[cfg(target_os = "android")]
+                {
+                    let hook_bridge = handle
+                        .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+                        .inner()
+                        .clone();
+                    let hook_handle = handle.clone();
+                    service.set_saf_export_hook(Arc::new(move |temp_path, file_name, mime_type, tree_uri| {
+                        let b = hook_bridge.clone();
+                        let h = hook_handle.clone();
+                        Box::pin(async move {
+                            let res = b
+                                .export_to_tree_uri(
+                                    &temp_path.to_string_lossy(),
+                                    &file_name,
+                                    &mime_type,
+                                    &tree_uri,
+                                )
+                                .await;
+                            if let Err(ref e) = res {
+                                let _ = h.emit(
+                                    "storage-warning",
+                                    format!(
+                                        "Saved {file_name} to App Downloads because your chosen folder wasn't accessible ({e})."
+                                    ),
+                                );
+                            }
+                            res
+                        })
+                    }));
+                }
 
                 *state_bg.service.write().await = Some(service.clone());
                 let _ = handle.emit("engine-ready", true);
@@ -648,6 +1257,57 @@ pub fn run() {
                                     sync_fgs(android_bridge.clone(), count, label).await;
                                 }
                             }
+                            #[cfg(not(target_os = "android"))]
+                            if state_bg.desktop_notifications.load(Ordering::SeqCst) {
+                                let should_notify = handle
+                                    .get_webview_window("main")
+                                    .map(|w| {
+                                        !w.is_visible().unwrap_or(true)
+                                            || !w.is_focused().unwrap_or(true)
+                                    })
+                                    .unwrap_or(true);
+                                if should_notify {
+                                    use tauri_plugin_notification::NotificationExt;
+                                    match &ev {
+                                        InboxEvent::MessageReceived { peer_id, kind, .. } => {
+                                            let sender = active_service
+                                                .db()
+                                                .get_peer(peer_id)
+                                                .await
+                                                .ok()
+                                                .flatten()
+                                                .map(|p| p.display_name)
+                                                .unwrap_or_else(|| "Paired device".to_string());
+                                            let body = if kind == "text" || kind == "url" || kind == "code" {
+                                                "New encrypted message"
+                                            } else {
+                                                "Incoming file received"
+                                            };
+                                            let _ = handle
+                                                .notification()
+                                                .builder()
+                                                .title(format!("Super Send · {sender}"))
+                                                .body(body)
+                                                .show();
+                                        }
+                                        InboxEvent::TransferCompleted {
+                                            local_path, avg_mbps, ..
+                                        } if !local_path.is_empty() => {
+                                            let name = Path::new(local_path)
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().to_string())
+                                                .unwrap_or_else(|| "file".to_string());
+                                            let _ = handle
+                                                .notification()
+                                                .builder()
+                                                .title("Super Send · Saved")
+                                                .body(format!("{name} ({avg_mbps:.1} Mbps)"))
+                                                .show();
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             let _ = handle.emit("inbox-event", ev);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -708,6 +1368,22 @@ pub fn run() {
             open_install_permission_settings,
             offer_android_update,
             install_pending_update,
+            get_storage_settings,
+            set_download_dir,
+            reset_download_dir,
+            open_download_dir,
+            pick_android_save_dir,
+            open_received_file,
+            reveal_received_file,
+            get_temp_cache_size,
+            clear_temp_cache,
+            open_battery_settings,
+            get_desktop_prefs,
+            set_desktop_prefs,
+            get_onboarding_done,
+            complete_onboarding,
+            should_skip_onboarding_flag,
+            export_chat_history,
         ])
         .run(tauri::generate_context!())
         .expect("error running Super Send");

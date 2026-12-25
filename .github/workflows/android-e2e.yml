@@ -91,7 +91,13 @@ jobs:
             adb shell pm grant dev.localinbox.app android.permission.POST_NOTIFICATIONS || true
             adb logcat -c
             mkdir -p maestro-artifacts
-            maestro test tests/maestro/smoke_test.yaml tests/maestro/02_settings_and_theme.yaml tests/maestro/03_qr_scanner_r8_check.yaml --test-output-dir maestro-artifacts
+            echo "Fresh-state ACTION_SEND deferral check (must not be blocked by onboarding)"
+            adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT "https://example.com/ci-share-cold" dev.localinbox.app/.MainActivity
+            sleep 3
+            adb shell pm clear dev.localinbox.app
+            adb shell pm grant dev.localinbox.app android.permission.CAMERA || true
+            adb shell pm grant dev.localinbox.app android.permission.POST_NOTIFICATIONS || true
+            maestro test tests/maestro/00_onboarding_skip.yaml tests/maestro/smoke_test.yaml tests/maestro/02_settings_and_theme.yaml tests/maestro/03_qr_scanner_r8_check.yaml --test-output-dir maestro-artifacts
             adb shell am force-stop dev.localinbox.app
             adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT "https://example.com/ci-share" dev.localinbox.app/.MainActivity
             sleep 3

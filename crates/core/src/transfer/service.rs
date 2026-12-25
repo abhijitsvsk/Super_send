@@ -14,7 +14,9 @@ use crate::net::lan_beacon::{
 use crate::net::pairing::{derive_sas_code, PairingTicket};
 use crate::net::sync_proto::{read_frame, write_frame, AttachmentMeta, SyncFrame, SYNC_ALPN};
 use crate::security::keys::{load_or_create_file_key, load_or_create_secret_key};
-use crate::security::sanitize::{sanitize_file_name, unique_destination_path};
+use crate::security::sanitize::{
+    is_shared_incoming_path, sanitize_file_name, strip_windows_verbatim, unique_destination_path,
+};
 use crate::transfer::progress::{InboxEvent, ProgressSampler};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -57,6 +59,36 @@ pub struct PeerDiagnostics {
 
 pub const MAX_UPDATE_APK_BYTES: u64 = 250 * 1024 * 1024;
 
+/// Optional platform hook invoked on Android after exporting a received blob to a temp file
+/// so it can be copied into a user-selected SAF directory (`ACTION_OPEN_DOCUMENT_TREE`).
+/// Args: `(temp_path, file_name, mime_type, tree_uri)` -> `Ok(content_uri)` or `Err(msg)`.
+pub type SafExportHook = Arc<
+    dyn Fn(
+            PathBuf,
+            String,
+            String,
+            String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::result::Result<String, String>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+fn verify_dir_writable(dir: &Path) -> Result<PathBuf> {
+    if !dir.is_absolute() {
+        return Err(InboxError::InvalidPath(format!(
+            "download folder must be an absolute path: {}",
+            dir.display()
+        )));
+    }
+    let clean = strip_windows_verbatim(dir);
+    fs::create_dir_all(&clean)?;
+    let probe = clean.join(format!(".supersend-write-test-{}", Ulid::new()));
+    fs::write(&probe, b"ok")?;
+    let _ = fs::remove_file(&probe);
+    Ok(clean)
+}
+
 pub fn is_supported_update_abi(abi: &str) -> bool {
     matches!(abi, "arm64-v8a" | "universal")
 }
@@ -81,6 +113,8 @@ pub struct InboxService {
 struct Inner {
     config: CoreConfig,
     display_name: Arc<std::sync::RwLock<String>>,
+    download_dir: Arc<std::sync::RwLock<PathBuf>>,
+    saf_export_hook: Arc<std::sync::RwLock<Option<SafExportHook>>>,
     db: Database,
     endpoint: Endpoint,
     _router: Router,
@@ -128,6 +162,24 @@ impl InboxService {
             .flatten()
             .filter(|s| !s.trim().is_empty());
         let initial_name = persisted_name.unwrap_or_else(|| config.display_name.clone());
+
+        let persisted_dl = db
+            .get_setting("download_dir")
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let initial_download_dir = match persisted_dl {
+            Some(ref raw) => match verify_dir_writable(Path::new(raw)) {
+                Ok(clean) => clean,
+                Err(err) => {
+                    tracing::warn!(%err, path = %raw, "saved download_dir unavailable; falling back to default");
+                    strip_windows_verbatim(&config.download_dir)
+                }
+            },
+            None => strip_windows_verbatim(&config.download_dir),
+        };
+        let _ = fs::create_dir_all(&initial_download_dir);
         let store = FsStore::load(config.blob_store_dir())
             .await
             .map_err(|e| InboxError::Transfer(format!("failed to load FsStore: {e}")))?;
@@ -166,10 +218,15 @@ impl InboxService {
         let active_pairing_nonces = Arc::new(Mutex::new(HashMap::new()));
 
         let display_name = Arc::new(std::sync::RwLock::new(initial_name));
+        let download_dir = Arc::new(std::sync::RwLock::new(initial_download_dir));
+        let saf_export_hook: Arc<std::sync::RwLock<Option<SafExportHook>>> =
+            Arc::new(std::sync::RwLock::new(None));
 
         let sync_handler = SyncProtocolHandler {
             config: config.clone(),
             display_name: display_name.clone(),
+            download_dir: download_dir.clone(),
+            saf_export_hook: saf_export_hook.clone(),
             db: db.clone(),
             endpoint: endpoint.clone(),
             store: store.clone(),
@@ -197,6 +254,8 @@ impl InboxService {
             inner: Arc::new(Inner {
                 config,
                 display_name,
+                download_dir,
+                saf_export_hook,
                 db,
                 endpoint,
                 _router: router,
@@ -438,6 +497,50 @@ impl InboxService {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn download_dir(&self) -> PathBuf {
+        self.inner
+            .download_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn default_download_dir(&self) -> PathBuf {
+        strip_windows_verbatim(&self.inner.config.download_dir)
+    }
+
+    pub fn set_saf_export_hook(&self, hook: SafExportHook) {
+        *self
+            .inner
+            .saf_export_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    pub async fn set_download_dir(&self, path: &Path) -> Result<PathBuf> {
+        let clean = verify_dir_writable(path)?;
+        let clean_str = clean.to_string_lossy().to_string();
+        self.inner.db.set_setting("download_dir", &clean_str).await?;
+        *self
+            .inner
+            .download_dir
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = clean.clone();
+        Ok(clean)
+    }
+
+    pub async fn reset_download_dir(&self) -> Result<PathBuf> {
+        let default_dir = self.default_download_dir();
+        fs::create_dir_all(&default_dir)?;
+        self.inner.db.delete_setting("download_dir").await?;
+        *self
+            .inner
+            .download_dir
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = default_dir.clone();
+        Ok(default_dir)
     }
 
     pub async fn set_display_name(&self, name: &str) -> Result<String> {
@@ -741,32 +844,52 @@ impl InboxService {
         file_path: &Path,
         caption: impl Into<String>,
     ) -> Result<MessageRecord> {
-        let meta = fs::metadata(file_path)?;
+        let abs_path = fs::canonicalize(file_path)?;
+        let is_android_staged = cfg!(target_os = "android") && is_shared_incoming_path(&abs_path);
+        self.send_file_message_inner(peer_id, &abs_path, caption, is_android_staged)
+            .await
+    }
+
+    /// Internal file-send helper. When `staged_copy` is true (Android `shared_incoming/`),
+    /// imports with `ImportMode::Copy`, clears `attachments.local_path`, and deletes the
+    /// temporary staging copy once committed to SQLite so no dangling path remains.
+    pub async fn send_file_message_inner(
+        &self,
+        peer_id: &str,
+        abs_path: &Path,
+        caption: impl Into<String>,
+        staged_copy: bool,
+    ) -> Result<MessageRecord> {
+        let meta = fs::metadata(abs_path)?;
         if !meta.is_file() {
             return Err(InboxError::InvalidPath(format!(
                 "not a regular file: {}",
-                file_path.display()
+                abs_path.display()
             )));
         }
-        let file_name = file_path
+        let file_name = abs_path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| InboxError::InvalidPath("invalid UTF-8 filename".into()))?
             .to_string();
-        let mime_type = mime_guess::from_path(file_path)
+        let mime_type = mime_guess::from_path(abs_path)
             .first_or_octet_stream()
             .to_string();
         let size_bytes = meta.len();
 
-        let abs_path = fs::canonicalize(file_path)?;
+        let import_mode = if staged_copy {
+            ImportMode::Copy
+        } else {
+            ImportMode::TryReference
+        };
         let add_tag = self
             .inner
             .store
             .blobs()
             .add_path_with_opts(AddPathOptions {
-                path: abs_path.clone(),
+                path: abs_path.to_path_buf(),
                 format: BlobFormat::Raw,
-                mode: ImportMode::TryReference,
+                mode: import_mode,
             })
             .await
             .map_err(|e| InboxError::Transfer(format!("add_path failed: {e}")))?;
@@ -783,6 +906,12 @@ impl InboxService {
             self.inner.blob_access.authorize_peer(remote_id, hash);
         }
 
+        let clean_local_path = if staged_copy {
+            None
+        } else {
+            Some(strip_windows_verbatim(abs_path).to_string_lossy().to_string())
+        };
+
         let msg_id = Ulid::new().to_string();
         let att_id = Ulid::new().to_string();
         let now = Utc::now().timestamp_millis();
@@ -793,7 +922,7 @@ impl InboxService {
             file_name,
             mime_type,
             size_bytes,
-            local_path: Some(abs_path.to_string_lossy().to_string()),
+            local_path: clean_local_path,
             thumb_bytes: None,
             created_at: now,
         };
@@ -822,6 +951,10 @@ impl InboxService {
         };
 
         self.inner.db.insert_outgoing_message(&mut msg).await?;
+
+        if staged_copy {
+            let _ = fs::remove_file(abs_path);
+        }
 
         self.inner
             .db
@@ -1010,15 +1143,27 @@ impl InboxService {
                     peer_id: msg.peer_id.clone(),
                 });
             }
-            Some(SyncFrame::Error { reason }) if reason.to_lowercase().contains("untrusted") => {
-                let _ = self.inner.events.send(InboxEvent::PeerNeedsRepair {
-                    peer_id: msg.peer_id.clone(),
-                    peer_name: peer.display_name.clone(),
-                    reason: reason.clone(),
-                });
-                return Err(InboxError::PeerNeedsRepair(reason));
+            Some(SyncFrame::Error { reason }) => {
+                if reason.to_lowercase().contains("untrusted") {
+                    let _ = self.inner.events.send(InboxEvent::PeerNeedsRepair {
+                        peer_id: msg.peer_id.clone(),
+                        peer_name: peer.display_name.clone(),
+                        reason: reason.clone(),
+                    });
+                    return Err(InboxError::PeerNeedsRepair(reason));
+                }
+                return Err(InboxError::Network(format!("peer rejected message: {reason}")));
             }
-            _ => {}
+            None => {
+                return Err(InboxError::Network(
+                    "peer closed stream without DeliveryAck".into(),
+                ));
+            }
+            Some(other) => {
+                return Err(InboxError::Network(format!(
+                    "unexpected response frame while awaiting DeliveryAck: {other:?}"
+                )));
+            }
         }
         Ok(())
     }
@@ -1110,8 +1255,16 @@ impl InboxService {
         peer_id: &str,
         att: &AttachmentRecord,
     ) -> Result<PathBuf> {
+        let dl_dir = self.download_dir();
+        let saf_hook = self
+            .inner
+            .saf_export_hook
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         download_attachment_inner(
-            &self.inner.config,
+            &dl_dir,
+            saf_hook.as_ref(),
             &self.inner.db,
             &self.inner.store,
             &self.inner.endpoint,
@@ -1522,6 +1675,8 @@ impl InboxService {
 struct SyncProtocolHandler {
     config: CoreConfig,
     display_name: Arc<std::sync::RwLock<String>>,
+    download_dir: Arc<std::sync::RwLock<PathBuf>>,
+    saf_export_hook: Arc<std::sync::RwLock<Option<SafExportHook>>>,
     db: Database,
     endpoint: Endpoint,
     store: FsStore,
@@ -1735,13 +1890,23 @@ impl ProtocolHandler for SyncProtocolHandler {
                         let db = self.db.clone();
                         let store = self.store.clone();
                         let endpoint = self.endpoint.clone();
-                        let config = self.config.clone();
+                        let dl_dir = self
+                            .download_dir
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let saf_hook = self
+                            .saf_export_hook
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
                         let events = self.events.clone();
                         let active_count = self.active_transfer_count.clone();
                         let pid = peer_str.clone();
                         tokio::spawn(async move {
                             if let Err(err) = download_attachment_inner(
-                                &config,
+                                &dl_dir,
+                                saf_hook.as_ref(),
                                 &db,
                                 &store,
                                 &endpoint,
@@ -2128,7 +2293,8 @@ impl ProtocolHandler for AuthorizedBlobsHandler {
 }
 
 async fn download_attachment_inner(
-    config: &CoreConfig,
+    download_dir: &Path,
+    saf_export_hook: Option<&SafExportHook>,
     db: &Database,
     store: &FsStore,
     endpoint: &Endpoint,
@@ -2228,46 +2394,134 @@ async fn download_attachment_inner(
         return Err(err);
     }
 
-    let dest = unique_destination_path(&config.download_dir, &att.file_name)?;
-    let abs_dest = if dest.is_absolute() {
-        dest
+    // If an Android user-picked SAF tree URI is configured and a hook is installed,
+    // export via ExportMode::Copy to a temp file so FsStore stays intact when the temp file is removed.
+    let saved_tree_uri = if saf_export_hook.is_some() {
+        db.get_setting("android_save_tree_uri")
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
     } else {
-        std::env::current_dir()?.join(dest)
+        None
     };
 
-    let export_res = store
-        .blobs()
-        .export_with_opts(ExportOptions {
-            hash,
-            target: abs_dest.clone(),
-            mode: ExportMode::TryReference,
-        })
-        .finish()
-        .await;
-    if let Err(e) = export_res {
-        tracing::warn!(error = %format!("{e:?}"), "TryReference export failed; falling back to Copy");
-        if let Err(e2) = store
+    let path_str: String;
+    let return_path: PathBuf;
+
+    if let (Some(hook), Some(tree_uri)) = (saf_export_hook, saved_tree_uri) {
+        let safe_name = sanitize_file_name(&att.file_name)?;
+        let tmp_dir = download_dir.join(".saf_tmp");
+        fs::create_dir_all(&tmp_dir)?;
+        let tmp_file = tmp_dir.join(format!("{}_{}", Ulid::new(), safe_name));
+        if let Err(e) = store
             .blobs()
             .export_with_opts(ExportOptions {
                 hash,
-                target: abs_dest.clone(),
+                target: tmp_file.clone(),
                 mode: ExportMode::Copy,
             })
             .finish()
             .await
         {
-            let err_msg = format!("export failed: {e2:?}");
+            let _ = fs::remove_file(&tmp_file);
+            let err_msg = format!("export failed: {e:?}");
             let _ = db
                 .update_transfer_progress(&transfer_id, "failed", last_bytes, Some(&err_msg))
                 .await;
             active_guard.fail(err_msg.clone());
             return Err(InboxError::Transfer(err_msg));
         }
+
+        let hook_res = hook(
+            tmp_file.clone(),
+            safe_name.clone(),
+            att.mime_type.clone(),
+            tree_uri,
+        )
+        .await;
+        let _ = fs::remove_file(&tmp_file);
+
+        match hook_res {
+            Ok(content_uri) => {
+                let _ = db.insert_persisted_uri(&att.id, &content_uri).await;
+                return_path = PathBuf::from(&content_uri);
+                path_str = content_uri;
+            }
+            Err(err) => {
+                tracing::warn!(%err, file = %att.file_name, "SAF export failed; falling back to app Downloads");
+                fs::create_dir_all(download_dir)?;
+                let dest = unique_destination_path(download_dir, &att.file_name)?;
+                let abs_dest = strip_windows_verbatim(&if dest.is_absolute() {
+                    dest
+                } else {
+                    std::env::current_dir()?.join(dest)
+                });
+                if let Err(e2) = store
+                    .blobs()
+                    .export_with_opts(ExportOptions {
+                        hash,
+                        target: abs_dest.clone(),
+                        mode: ExportMode::Copy,
+                    })
+                    .finish()
+                    .await
+                {
+                    let err_msg = format!("export failed: {e2:?}");
+                    let _ = db
+                        .update_transfer_progress(&transfer_id, "failed", last_bytes, Some(&err_msg))
+                        .await;
+                    active_guard.fail(err_msg.clone());
+                    return Err(InboxError::Transfer(err_msg));
+                }
+                path_str = abs_dest.to_string_lossy().to_string();
+                return_path = abs_dest;
+            }
+        }
+    } else {
+        fs::create_dir_all(download_dir)?;
+        let dest = unique_destination_path(download_dir, &att.file_name)?;
+        let abs_dest = strip_windows_verbatim(&if dest.is_absolute() {
+            dest
+        } else {
+            std::env::current_dir()?.join(dest)
+        });
+
+        let export_res = store
+            .blobs()
+            .export_with_opts(ExportOptions {
+                hash,
+                target: abs_dest.clone(),
+                mode: ExportMode::TryReference,
+            })
+            .finish()
+            .await;
+        if let Err(e) = export_res {
+            tracing::warn!(error = %format!("{e:?}"), "TryReference export failed; falling back to Copy");
+            if let Err(e2) = store
+                .blobs()
+                .export_with_opts(ExportOptions {
+                    hash,
+                    target: abs_dest.clone(),
+                    mode: ExportMode::Copy,
+                })
+                .finish()
+                .await
+            {
+                let err_msg = format!("export failed: {e2:?}");
+                let _ = db
+                    .update_transfer_progress(&transfer_id, "failed", last_bytes, Some(&err_msg))
+                    .await;
+                active_guard.fail(err_msg.clone());
+                return Err(InboxError::Transfer(err_msg));
+            }
+        }
+        path_str = abs_dest.to_string_lossy().to_string();
+        return_path = abs_dest;
     }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let avg_mbps = sampler.avg_mbps(att.size_bytes);
-    let path_str = abs_dest.to_string_lossy().to_string();
 
     db.update_attachment_local_path(&att.id, &path_str).await?;
     db.update_transfer_progress(&transfer_id, "completed", att.size_bytes, None)
@@ -2283,7 +2537,7 @@ async fn download_attachment_inner(
         avg_mbps,
     });
 
-    Ok(abs_dest)
+    Ok(return_path)
 }
 
 #[cfg(test)]
@@ -2533,5 +2787,206 @@ mod tests {
 
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_dir_runtime_change_reset_and_saf_hook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sender = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "dl-sender", true),
+            &tmp.path().join("dl-sender.key"),
+        )
+        .await
+        .unwrap();
+        let receiver = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "dl-recv", true),
+            &tmp.path().join("dl-recv.key"),
+        )
+        .await
+        .unwrap();
+
+        // Reject relative paths without clobbering active download_dir.
+        let initial = receiver.download_dir();
+        assert!(receiver.set_download_dir(Path::new("relative/folder")).await.is_err());
+        assert_eq!(receiver.download_dir(), initial);
+
+        // Switch to a custom folder mid-session.
+        let custom_dir = tmp.path().join("custom_downloads");
+        let saved = receiver.set_download_dir(&custom_dir).await.unwrap();
+        assert_eq!(saved, strip_windows_verbatim(&custom_dir));
+        assert_eq!(receiver.download_dir(), saved);
+
+        // Pair sender -> receiver.
+        let (_, ticket) = receiver.create_pairing_ticket().unwrap();
+        let (peer_r, _) = sender.pair_with_ticket(&ticket).await.unwrap();
+
+        // Test staged copy cleanup on sender (Android shared_incoming behavior).
+        let staging_dir = tmp.path().join("shared_incoming");
+        fs::create_dir_all(&staging_dir).unwrap();
+        let staged_file = staging_dir.join("hello.txt");
+        let payload = b"super send custom folder test bytes";
+        fs::write(&staged_file, payload).unwrap();
+        let sent_msg = sender
+            .send_file_message_inner(&peer_r.node_id, &staged_file, "caption", true)
+            .await
+            .unwrap();
+        assert!(sent_msg.attachments[0].local_path.is_none(), "staged copy must clear local_path");
+        assert!(!staged_file.exists(), "staged copy must be deleted after SQLite commit");
+
+        // Wait for receiver auto-download to land inside custom_dir.
+        let att_id = sent_msg.attachments[0].id.clone();
+        let mut rx_r = receiver.subscribe();
+        let landed_path = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                match rx_r.recv().await.unwrap() {
+                    InboxEvent::TransferCompleted {
+                        attachment_id,
+                        local_path,
+                        ..
+                    } if attachment_id == att_id => {
+                        return PathBuf::from(local_path);
+                    }
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("auto-download did not finish in custom_dir");
+        assert!(landed_path.starts_with(&saved), "expected {landed_path:?} inside {saved:?}");
+        assert_eq!(fs::read(&landed_path).unwrap(), payload);
+
+        // Verify list_attachment_dirs, has_attachment_path, and export strips thumb_bytes.
+        let dirs = receiver.db().list_attachment_dirs().await.unwrap();
+        assert!(dirs.iter().any(|d| Path::new(d) == saved));
+        assert!(receiver.db().has_attachment_path(&landed_path.to_string_lossy()).await.unwrap());
+        let exported = receiver.db().list_all_messages_for_export().await.unwrap();
+        assert!(!exported.is_empty());
+        assert!(exported.iter().all(|m| m.attachments.iter().all(|a| a.thumb_bytes.is_none())));
+
+        // Verify SAF export hook persists content:// URI and leaves FsStore intact.
+        receiver.db().set_setting("android_save_tree_uri", "content://test-tree/root").await.unwrap();
+        receiver.set_saf_export_hook(Arc::new(|temp_path, file_name, _mime, _tree| {
+            Box::pin(async move {
+                assert!(temp_path.exists(), "temp file must exist when hook runs");
+                Ok(format!("content://test-tree/doc/{file_name}"))
+            })
+        }));
+        let saf_src = tmp.path().join("saf_sample.bin");
+        fs::write(&saf_src, b"saf payload").unwrap();
+        let saf_msg = sender.send_file_message(&peer_r.node_id, &saf_src, "").await.unwrap();
+        let saf_att_id = saf_msg.attachments[0].id.clone();
+        let saf_uri = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                match rx_r.recv().await.unwrap() {
+                    InboxEvent::TransferCompleted {
+                        attachment_id,
+                        local_path,
+                        ..
+                    } if attachment_id == saf_att_id => {
+                        return local_path;
+                    }
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("SAF export download did not complete");
+        assert!(saf_uri.starts_with("content://test-tree/doc/saf_sample.bin"));
+        assert!(receiver.db().has_attachment_path(&saf_uri).await.unwrap());
+
+        // Reset restores default download_dir.
+        let reset = receiver.reset_download_dir().await.unwrap();
+        assert_eq!(reset, receiver.default_download_dir());
+
+        sender.shutdown().await.unwrap();
+        receiver.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_message_on_conn_rejects_eof_without_ack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sender = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "eof-sender", true),
+            &tmp.path().join("eof-sender.key"),
+        )
+        .await
+        .unwrap();
+
+        let (eof_ep, _, _) = bind_local_only_endpoint(
+            SecretKey::generate(),
+            crate::config::CongestionMode::Bbr3,
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+
+        #[derive(Clone, Debug)]
+        struct EofHandler;
+        impl ProtocolHandler for EofHandler {
+            async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+                if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let _ = read_frame(&mut recv).await;
+                    let _ = send.finish();
+                    let _ = send.stopped().await;
+                }
+                Ok(())
+            }
+        }
+        let eof_router = Router::builder(eof_ep.clone())
+            .accept(SYNC_ALPN, EofHandler)
+            .spawn();
+        let eof_id = eof_ep.id();
+        let eof_addrs: Vec<SocketAddr> = eof_ep
+            .bound_sockets()
+            .into_iter()
+            .map(|sa| {
+                if sa.ip().is_unspecified() {
+                    SocketAddr::new("127.0.0.1".parse().unwrap(), sa.port())
+                } else {
+                    sa
+                }
+            })
+            .collect();
+
+        let peer_id_str = eof_id.to_string();
+        sender
+            .db()
+            .upsert_paired_peer(&peer_id_str, "EOF Peer", "linux", &eof_addrs)
+            .await
+            .unwrap();
+        let peer = sender.db().get_peer(&peer_id_str).await.unwrap().unwrap();
+        let mut msg = MessageRecord {
+            id: Ulid::new().to_string(),
+            peer_id: peer_id_str.clone(),
+            sender_id: sender.node_id().to_string(),
+            seq: 1,
+            kind: "text".into(),
+            body: "should stay queued".into(),
+            reply_to_id: None,
+            extracted_urls: vec![],
+            created_at: Utc::now().timestamp_millis(),
+            delivery_state: "queued".into(),
+            attachments: vec![],
+        };
+        sender.db().insert_outgoing_message(&mut msg).await.unwrap();
+
+        let conn = sender
+            .inner
+            .endpoint
+            .connect(
+                EndpointAddr::from_parts(eof_id, eof_addrs.into_iter().map(TransportAddr::Ip)),
+                SYNC_ALPN,
+            )
+            .await
+            .unwrap();
+        let res = sender.push_message_on_conn(&conn, &peer, &msg).await;
+        assert!(res.is_err(), "expected EOF without DeliveryAck to fail");
+        let queued = sender.db().list_queued_messages(&peer_id_str, 10).await.unwrap();
+        assert_eq!(queued.len(), 1, "message must remain queued after EOF");
+
+        let _ = eof_router.shutdown().await;
+        eof_ep.close().await;
+        sender.shutdown().await.unwrap();
     }
 }

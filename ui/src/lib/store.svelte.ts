@@ -2,6 +2,7 @@ import { api } from "./api";
 import type {
   AppVersionInfo,
   AttachmentRecord,
+  DesktopPrefs,
   DeviceInfo,
   FilterTab,
   InboxEvent,
@@ -9,6 +10,7 @@ import type {
   PeerRecord,
   PendingUpdateOffer,
   SharedItem,
+  StorageSettings,
   ThemeMode,
   ToastItem,
   TransferProgressState,
@@ -41,6 +43,11 @@ class AppStore {
 
   device = $state<DeviceInfo | null>(null);
   appVersion = $state<AppVersionInfo | null>(null);
+  storageSettings = $state<StorageSettings | null>(null);
+  desktopPrefs = $state<DesktopPrefs>({
+    minimize_to_tray: true,
+    desktop_notifications: true,
+  });
 
   peers = $state<PeerRecord[]>([]);
   onlineMap = $state<Record<string, boolean>>({});
@@ -65,6 +72,7 @@ class AppStore {
   sidebarCollapsed = $state<boolean>(loadInitialCollapsed());
   mobileChatOpen = $state(false);
 
+  onboardingOpen = $state(false);
   pairingOpen = $state(false);
   settingsOpen = $state(false);
   profilePeerId = $state<string | null>(null);
@@ -140,7 +148,10 @@ class AppStore {
     const uEv = await api.onInboxEvent((ev) => {
       void this.handleInboxEvent(ev);
     });
-    this.unlisteners.push(uReady, uErr, uEv);
+    const uWarn = await api.onStorageWarning((msg) => {
+      this.toast(msg, "error", 6000);
+    });
+    this.unlisteners.push(uReady, uErr, uEv, uWarn);
 
     window.addEventListener("localinbox-share", () => {
       void this.pullShares();
@@ -196,19 +207,51 @@ class AppStore {
   private async hydrateAfterReady() {
     if (this.ready) return;
     try {
-      const [info, peers, ver, updateOffer] = await Promise.all([
+      const [
+        info,
+        peers,
+        ver,
+        updateOffer,
+        storage,
+        prefs,
+        onboardingDone,
+        skipFlag,
+        drainedShares,
+      ] = await Promise.all([
         api.deviceInfo(),
         api.listPeers(),
         api.getAppVersion().catch(() => null),
         api.listPendingUpdate().catch(() => null),
+        api.getStorageSettings().catch(() => null),
+        api.getDesktopPrefs().catch(() => null),
+        api.getOnboardingDone().catch(() => true),
+        api.shouldSkipOnboardingFlag().catch(() => false),
+        api.takePendingShares().catch((): SharedItem[] => []),
       ]);
       this.device = info;
       this.peers = peers;
       this.appVersion = ver;
       if (updateOffer) this.pendingUpdate = updateOffer;
+      if (storage) this.storageSettings = storage;
+      if (prefs) this.desktopPrefs = prefs;
+      if (drainedShares.length > 0) {
+        this.pendingShares = [...this.pendingShares, ...drainedShares];
+      }
       if (!this.activePeerId && peers.length > 0) {
         this.activePeerId = peers[0].node_id;
       }
+
+      if (peers.length > 0 && !onboardingDone) {
+        void api.completeOnboarding().catch(() => {});
+      } else if (
+        !onboardingDone &&
+        peers.length === 0 &&
+        this.pendingShares.length === 0 &&
+        !skipFlag
+      ) {
+        this.onboardingOpen = true;
+      }
+
       this.ready = true;
       await this.loadMessages();
       await this.pullShares();
@@ -221,6 +264,19 @@ class AppStore {
     } catch (e) {
       this.startupError = String(e);
     }
+  }
+
+  async refreshStorageSettings() {
+    try {
+      this.storageSettings = await api.getStorageSettings();
+    } catch {
+      // ignore
+    }
+  }
+
+  async finishOnboarding() {
+    this.onboardingOpen = false;
+    await api.completeOnboarding().catch(() => {});
   }
 
   async refreshDeviceInfo() {
@@ -377,6 +433,10 @@ class AppStore {
       const items = await api.takePendingShares();
       if (items.length > 0) {
         this.pendingShares = [...this.pendingShares, ...items];
+        // Defer onboarding (without marking onboarding_done) so cold ACTION_SEND file shares aren't blocked.
+        if (this.onboardingOpen) {
+          this.onboardingOpen = false;
+        }
       }
     } catch {
       // ignore on desktop

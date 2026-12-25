@@ -1,0 +1,15 @@
+appId: dev.localinbox.app
+---
+- launchApp:
+    clearState: false
+- assertVisible: "Name this device"
+- assertVisible: "Skip setup"
+- tapOn: "Next"
+- assertVisible: "Choose save folder"
+- assertVisible: "Allow Unrestricted Battery"
+- tapOn: "Next"
+- assertVisible: "Pair your first device"
+- assertVisible: "Skip"
+- tapOn: "Skip"
+- assertVisible: "Chats"
+- assertVisible: "Pair Device"

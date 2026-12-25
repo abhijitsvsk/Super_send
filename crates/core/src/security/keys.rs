@@ -20,18 +20,45 @@ const KEYRING_ACCOUNT: &str = "ed25519-identity";
 ///   platform Kotlin bridge, or use the app-private internal storage fallback.
 pub fn load_or_create_secret_key(fallback_path: &Path) -> Result<(SecretKey, bool)> {
     #[cfg(not(target_os = "android"))]
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
+    {
+        return load_or_create_secret_key_for(KEYRING_SERVICE, KEYRING_ACCOUNT, fallback_path);
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        if let Some(key) = load_fallback_key(fallback_path)? {
+            return Ok((key, false));
+        }
+        let key = SecretKey::generate();
+        write_fallback_key(fallback_path, &key)?;
+        Ok((key, false))
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn load_or_create_secret_key_for(
+    service: &str,
+    account: &str,
+    fallback_path: &Path,
+) -> Result<(SecretKey, bool)> {
+    if let Ok(entry) = keyring::Entry::new(service, account) {
         if let Ok(hex_key) = entry.get_password() {
             if let Ok(bytes) = decode_key_hex(&hex_key) {
                 return Ok((SecretKey::from_bytes(&bytes), true));
             }
         }
         // Try migrating an existing fallback file if present, otherwise generate new.
-        let key = load_fallback_key(fallback_path)?
-            .unwrap_or_else(SecretKey::generate);
+        let key = load_fallback_key(fallback_path)?.unwrap_or_else(SecretKey::generate);
         let hex_key = hex::encode(key.to_bytes());
         if entry.set_password(&hex_key).is_ok() {
-            return Ok((key, true));
+            // Read back immediately to verify the credential store actually persisted it
+            // (prevents silent key loss if a platform backend is unavailable/ephemeral).
+            if let Ok(roundtrip) = entry.get_password() {
+                if roundtrip.trim().eq_ignore_ascii_case(&hex_key) {
+                    return Ok((key, true));
+                }
+            }
+            tracing::warn!("OS keyring write did not persist on read-back; using fallback key file");
         }
         write_fallback_key(fallback_path, &key)?;
         return Ok((key, false));
@@ -117,5 +144,25 @@ mod tests {
         let k1 = load_or_create_file_key(&p).unwrap();
         let k2 = load_or_create_file_key(&p).unwrap();
         assert_eq!(k1.to_bytes(), k2.to_bytes());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn os_keyring_identity_persists_across_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("fallback.key");
+        let svc = format!("dev.localinbox.test.{}", ulid::Ulid::new());
+        let acc = "identity-test";
+
+        let (k1, used_keyring_1) = load_or_create_secret_key_for(&svc, acc, &p).unwrap();
+        let (k2, used_keyring_2) = load_or_create_secret_key_for(&svc, acc, &p).unwrap();
+        assert_eq!(k1.to_bytes(), k2.to_bytes(), "identity key changed across reload");
+        assert_eq!(used_keyring_1, used_keyring_2);
+        #[cfg(target_os = "windows")]
+        assert!(used_keyring_1, "Windows must persist identity key in Windows Credential Manager");
+
+        if let Ok(entry) = keyring::Entry::new(&svc, acc) {
+            let _ = entry.delete_credential();
+        }
     }
 }

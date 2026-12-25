@@ -44,7 +44,7 @@
     }
     if (!targetPath) return;
     try {
-      await api.openLocalFile(targetPath);
+      await api.openLocalFile(targetPath, att.mime_type);
     } catch (e) {
       store.toast(`Could not open file: ${String(e)}`, "error", 4000);
     }

@@ -333,7 +333,7 @@ export const mockApi = {
   },
   getAppVersion: async (): Promise<AppVersionInfo> => ({
     versionName: "1.0.0",
-    versionCode: 1004,
+    versionCode: 1008,
     abi: "x86_64",
     certSha256: "preview",
     updatesDir: null,
@@ -364,6 +364,68 @@ export const mockApi = {
       listeners = listeners.filter((fn) => fn !== cb);
     };
   },
+  onStorageWarning: async () => () => {},
+  getStorageSettings: async () => ({
+    download_dir: "C:/Downloads/SuperSend",
+    default_download_dir: "C:/Downloads/SuperSend",
+    is_custom: false,
+    is_cross_drive: false,
+    android_tree_uri: null,
+    android_tree_label: null,
+  }),
+  setDownloadDir: async (path: string) => ({
+    download_dir: path,
+    default_download_dir: "C:/Downloads/SuperSend",
+    is_custom: true,
+    is_cross_drive: path.toUpperCase().startsWith("D:"),
+    android_tree_uri: null,
+    android_tree_label: null,
+  }),
+  resetDownloadDir: async () => ({
+    download_dir: "C:/Downloads/SuperSend",
+    default_download_dir: "C:/Downloads/SuperSend",
+    is_custom: false,
+    is_cross_drive: false,
+    android_tree_uri: null,
+    android_tree_label: null,
+  }),
+  openDownloadDir: async () => {},
+  pickAndroidSaveDir: async () => ({
+    download_dir: "/data/user/0/dev.localinbox.app/files/Download",
+    default_download_dir: "/data/user/0/dev.localinbox.app/files/Download",
+    is_custom: true,
+    is_cross_drive: false,
+    android_tree_uri: "content://com.android.externalstorage.documents/tree/primary%3ASuperSend",
+    android_tree_label: "SuperSend",
+  }),
+  getTempCacheSize: async () => 12_582_912,
+  clearTempCache: async () => 12_582_912,
+  openBatterySettings: async () => {},
+  getDesktopPrefs: async () => ({
+    minimize_to_tray: true,
+    desktop_notifications: true,
+  }),
+  setDesktopPrefs: async (minimize_to_tray: boolean, desktop_notifications: boolean) => ({
+    minimize_to_tray,
+    desktop_notifications,
+  }),
+  getOnboardingDone: async () => {
+    try {
+      return new URLSearchParams(window.location.search).get("onboarding") !== "1";
+    } catch {
+      return true;
+    }
+  },
+  completeOnboarding: async () => {},
+  shouldSkipOnboardingFlag: async () => false,
+  exportChatHistory: async () => ({
+    saved: true,
+    cancelled: false,
+    count: mockMessages.length,
+    path: "super-send-chats.json",
+  }),
+  pickFolder: async () => "D:/SuperSend",
+  pickExportJsonPath: async () => "C:/Documents/super-send-chats.json",
   pickFiles: async () => ["C:/Documents/project_slides.pptx"],
   pickApkFile: async () => "C:/Releases/SuperSend-arm64-v1.0.1.apk",
   openLocalFile: async () => {},

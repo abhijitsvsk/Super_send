@@ -77,6 +77,75 @@ struct OkResponse {
     ok: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BytesResponse {
+    bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BytesFreedResponse {
+    bytes_freed: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenSavedUriRequest<'a> {
+    uri_or_path: &'a str,
+    mime_type: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PickSaveDirRequest<'a> {
+    previous_tree_uri: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickSaveDirResult {
+    pub cancelled: bool,
+    pub tree_uri: Option<String>,
+    pub label: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReleaseSaveDirRequest<'a> {
+    tree_uri: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportToTreeUriRequest<'a> {
+    temp_path: &'a str,
+    file_name: &'a str,
+    mime_type: &'a str,
+    tree_uri: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContentUriResponse {
+    content_uri: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportJsonRequest<'a> {
+    file_name: &'a str,
+    content: &'a str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportJsonResult {
+    pub saved: bool,
+    pub cancelled: bool,
+    pub uri: Option<String>,
+}
+
 /// Thin typed wrapper around `dev.localinbox.app.LocalInboxPlugin` (Kotlin).
 pub struct AndroidBridge<R: Runtime>(pub Arc<PluginHandle<R>>);
 
@@ -179,6 +248,108 @@ impl<R: Runtime> AndroidBridge<R> {
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub async fn get_temp_cache_size(&self) -> Result<u64, String> {
+        let resp: BytesResponse = self
+            .0
+            .run_mobile_plugin_async("getTempCacheSize", ())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp.bytes)
+    }
+
+    pub async fn clear_temp_cache(&self) -> Result<u64, String> {
+        let resp: BytesFreedResponse = self
+            .0
+            .run_mobile_plugin_async("clearTempCache", ())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp.bytes_freed)
+    }
+
+    pub async fn open_battery_settings(&self) -> Result<(), String> {
+        let _: OkResponse = self
+            .0
+            .run_mobile_plugin_async("openBatterySettings", ())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn open_saved_uri(
+        &self,
+        uri_or_path: &str,
+        mime_type: Option<&str>,
+    ) -> Result<(), String> {
+        let _: OkResponse = self
+            .0
+            .run_mobile_plugin_async(
+                "openSavedUri",
+                OpenSavedUriRequest {
+                    uri_or_path,
+                    mime_type,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn pick_save_directory(
+        &self,
+        previous_tree_uri: Option<&str>,
+    ) -> Result<PickSaveDirResult, String> {
+        self.0
+            .run_mobile_plugin_async(
+                "pickSaveDirectory",
+                PickSaveDirRequest { previous_tree_uri },
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn release_save_directory(&self, tree_uri: Option<&str>) -> Result<(), String> {
+        let _: OkResponse = self
+            .0
+            .run_mobile_plugin_async("releaseSaveDirectory", ReleaseSaveDirRequest { tree_uri })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn export_to_tree_uri(
+        &self,
+        temp_path: &str,
+        file_name: &str,
+        mime_type: &str,
+        tree_uri: &str,
+    ) -> Result<String, String> {
+        let resp: ContentUriResponse = self
+            .0
+            .run_mobile_plugin_async(
+                "exportToTreeUri",
+                ExportToTreeUriRequest {
+                    temp_path,
+                    file_name,
+                    mime_type,
+                    tree_uri,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp.content_uri)
+    }
+
+    pub async fn export_json_document(
+        &self,
+        file_name: &str,
+        content: &str,
+    ) -> Result<ExportJsonResult, String> {
+        self.0
+            .run_mobile_plugin_async("exportJsonDocument", ExportJsonRequest { file_name, content })
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 

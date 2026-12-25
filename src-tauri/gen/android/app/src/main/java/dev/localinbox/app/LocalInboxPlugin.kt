@@ -9,13 +9,18 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.webkit.MimeTypeMap
 import android.webkit.WebView
+import androidx.activity.result.ActivityResult
+import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -61,8 +66,43 @@ class InstallApkArgs {
   var expectedCertSha256: String? = null
 }
 
+@InvokeArg
+class OpenSavedUriArgs {
+  var uriOrPath: String? = null
+  var mimeType: String? = null
+}
+
+@InvokeArg
+class PickSaveDirArgs {
+  var previousTreeUri: String? = null
+}
+
+@InvokeArg
+class ReleaseSaveDirArgs {
+  var treeUri: String? = null
+}
+
+@InvokeArg
+class ExportToTreeUriArgs {
+  var tempPath: String? = null
+  var fileName: String? = null
+  var mimeType: String? = null
+  var treeUri: String? = null
+}
+
+@InvokeArg
+class ExportJsonArgs {
+  var fileName: String? = null
+  var content: String? = null
+}
+
 @TauriPlugin
 class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
+  @Volatile
+  private var pendingPrevTreeUri: String? = null
+
+  @Volatile
+  private var pendingJsonContent: String? = null
   companion object {
     private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
     private const val KEY_ALIAS = "dev.localinbox.identity.wrap.v1"
@@ -234,12 +274,22 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
     if (activity.intent?.action == Intent.ACTION_SEND || activity.intent?.action == Intent.ACTION_SEND_MULTIPLE) {
       activity.intent = Intent(Intent.ACTION_MAIN)
     }
-    // Clear any stale downloaded update APKs on startup so cache stays lean.
+    // Clear stale downloaded update APKs and >24h leftover shared_incoming staging copies.
     stagingExecutor.execute {
       try {
-        val dir = File(activity.applicationContext.cacheDir, "updates")
-        if (dir.exists()) {
-          dir.deleteRecursively()
+        val ctx = activity.applicationContext
+        val updatesDir = File(ctx.cacheDir, "updates")
+        if (updatesDir.exists()) {
+          updatesDir.deleteRecursively()
+        }
+        val stagingDir = File(ctx.filesDir, "shared_incoming")
+        if (stagingDir.exists()) {
+          val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+          stagingDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.lastModified() < cutoff) {
+              f.delete()
+            }
+          }
         }
       } catch (_: Throwable) {
         // Ignore cleanup errors.
@@ -252,6 +302,327 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
     if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
       activity.intent = Intent(Intent.ACTION_MAIN)
     }
+  }
+
+  @Command
+  fun getTempCacheSize(invoke: Invoke) {
+    stagingExecutor.execute {
+      val ctx = activity.applicationContext
+      val total = dirSizeBytes(File(ctx.cacheDir, "updates")) +
+        dirSizeBytes(File(ctx.filesDir, "shared_incoming"))
+      invoke.resolve(JSObject().apply { put("bytes", total) })
+    }
+  }
+
+  @Command
+  fun clearTempCache(invoke: Invoke) {
+    stagingExecutor.execute {
+      val ctx = activity.applicationContext
+      var freed = 0L
+      val updatesDir = File(ctx.cacheDir, "updates")
+      if (updatesDir.exists()) {
+        freed += dirSizeBytes(updatesDir)
+        updatesDir.deleteRecursively()
+      }
+      val stagingDir = File(ctx.filesDir, "shared_incoming")
+      if (stagingDir.exists()) {
+        val cutoff = System.currentTimeMillis() - 5_000L
+        stagingDir.listFiles()?.forEach { f ->
+          if (f.isFile && f.lastModified() < cutoff) {
+            val len = f.length()
+            if (f.delete()) freed += len
+          }
+        }
+      }
+      invoke.resolve(JSObject().apply { put("bytesFreed", freed) })
+    }
+  }
+
+  @Command
+  fun openBatterySettings(invoke: Invoke) {
+    try {
+      val ctx = activity.applicationContext
+      val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      try {
+        activity.startActivity(intent)
+      } catch (_: Throwable) {
+        val fallback = Intent(
+          Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+          Uri.parse("package:${ctx.packageName}")
+        ).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        activity.startActivity(fallback)
+      }
+      invoke.resolve(JSObject().apply { put("ok", true) })
+    } catch (t: Throwable) {
+      invoke.reject("Failed to open battery settings: ${t.message ?: t.javaClass.simpleName}")
+    }
+  }
+
+  @Command
+  fun openSavedUri(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(OpenSavedUriArgs::class.java)
+      val raw = args.uriOrPath?.trim().orEmpty()
+      if (raw.isEmpty()) {
+        invoke.reject("No file path or URI provided")
+        return
+      }
+      val ctx = activity.applicationContext
+      val uri: Uri = if (raw.startsWith("content://")) {
+        Uri.parse(raw)
+      } else {
+        val file = File(raw)
+        if (!file.exists()) {
+          invoke.reject("File no longer exists")
+          return
+        }
+        FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+      }
+      val ext = raw.substringAfterLast('.', "").lowercase()
+      val inferredMime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+      val mime = args.mimeType?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+        ?: ctx.contentResolver.getType(uri)
+        ?: inferredMime
+        ?: "*/*"
+      val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, mime)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      activity.startActivity(Intent.createChooser(viewIntent, "Open with").apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      })
+      invoke.resolve(JSObject().apply { put("ok", true) })
+    } catch (t: Throwable) {
+      invoke.reject("Could not open file: ${t.message ?: t.javaClass.simpleName}")
+    }
+  }
+
+  @Command
+  fun pickSaveDirectory(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(PickSaveDirArgs::class.java)
+      pendingPrevTreeUri = args.previousTreeUri
+      val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+        addFlags(
+          Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        )
+      }
+      startActivityForResult(invoke, intent, "onSaveDirPicked")
+    } catch (t: Throwable) {
+      invoke.reject("Could not open folder picker: ${t.message ?: t.javaClass.simpleName}")
+    }
+  }
+
+  @ActivityCallback
+  fun onSaveDirPicked(invoke: Invoke, result: ActivityResult) {
+    if (result.resultCode != Activity.RESULT_OK) {
+      invoke.resolve(JSObject().apply { put("cancelled", true) })
+      return
+    }
+    val treeUri = result.data?.data
+    if (treeUri == null) {
+      invoke.resolve(JSObject().apply { put("cancelled", true) })
+      return
+    }
+    try {
+      val resolver = activity.applicationContext.contentResolver
+      val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+      resolver.takePersistableUriPermission(treeUri, flags)
+
+      val prev = pendingPrevTreeUri
+      pendingPrevTreeUri = null
+      if (!prev.isNullOrBlank() && prev != treeUri.toString()) {
+        try {
+          resolver.releasePersistableUriPermission(Uri.parse(prev), flags)
+        } catch (_: Throwable) {
+          // Best-effort release to avoid leaking Android's persistable URI slots.
+        }
+      }
+
+      val label = resolveTreeLabel(activity.applicationContext, treeUri)
+      invoke.resolve(JSObject().apply {
+        put("cancelled", false)
+        put("treeUri", treeUri.toString())
+        put("label", label)
+      })
+    } catch (t: Throwable) {
+      invoke.reject("Could not save folder permission: ${t.message ?: t.javaClass.simpleName}")
+    }
+  }
+
+  @Command
+  fun releaseSaveDirectory(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(ReleaseSaveDirArgs::class.java)
+      val prev = args.treeUri
+      if (!prev.isNullOrBlank()) {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        try {
+          activity.applicationContext.contentResolver.releasePersistableUriPermission(Uri.parse(prev), flags)
+        } catch (_: Throwable) {
+          // Ignore if already revoked.
+        }
+      }
+      invoke.resolve(JSObject().apply { put("ok", true) })
+    } catch (t: Throwable) {
+      invoke.resolve(JSObject().apply { put("ok", true) })
+    }
+  }
+
+  @Command
+  fun exportToTreeUri(invoke: Invoke) {
+    val args = try {
+      invoke.parseArgs(ExportToTreeUriArgs::class.java)
+    } catch (t: Throwable) {
+      invoke.reject("Invalid export args: ${t.message ?: t.javaClass.simpleName}")
+      return
+    }
+    val tempPath = args.tempPath?.trim().orEmpty()
+    val fileName = sanitizeDisplayName(args.fileName ?: "file")
+    val mime = args.mimeType?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+    val treeUriStr = args.treeUri?.trim().orEmpty()
+    if (tempPath.isEmpty() || treeUriStr.isEmpty()) {
+      invoke.reject("Missing tempPath or treeUri")
+      return
+    }
+
+    val ctx = activity.applicationContext
+    stagingExecutor.execute {
+      try {
+        val srcFile = File(tempPath)
+        if (!srcFile.exists() || !srcFile.isFile) {
+          invoke.reject("Temp export file not found")
+          return@execute
+        }
+        val resolver = ctx.contentResolver
+        val treeUri = Uri.parse(treeUriStr)
+        val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+        val docUri = DocumentsContract.createDocument(resolver, parentDocUri, mime, fileName)
+          ?: run {
+            invoke.reject("Could not create document in selected folder")
+            return@execute
+          }
+        resolver.openOutputStream(docUri)?.use { out ->
+          FileInputStream(srcFile).use { input ->
+            val buf = ByteArray(COPY_BUFFER_BYTES)
+            while (true) {
+              val read = input.read(buf)
+              if (read <= 0) break
+              out.write(buf, 0, read)
+            }
+            out.flush()
+          }
+        } ?: run {
+          invoke.reject("Could not open output stream for selected folder")
+          return@execute
+        }
+        invoke.resolve(JSObject().apply { put("contentUri", docUri.toString()) })
+      } catch (t: Throwable) {
+        invoke.reject("SAF export failed: ${t.message ?: t.javaClass.simpleName}")
+      }
+    }
+  }
+
+  @Command
+  fun exportJsonDocument(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(ExportJsonArgs::class.java)
+      val fileName = sanitizeDisplayName(args.fileName ?: "super-send-chats.json")
+      pendingJsonContent = args.content ?: "[]"
+      val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = "application/json"
+        putExtra(Intent.EXTRA_TITLE, fileName)
+      }
+      startActivityForResult(invoke, intent, "onJsonExportPicked")
+    } catch (t: Throwable) {
+      pendingJsonContent = null
+      invoke.reject("Could not open save dialog: ${t.message ?: t.javaClass.simpleName}")
+    }
+  }
+
+  @ActivityCallback
+  fun onJsonExportPicked(invoke: Invoke, result: ActivityResult) {
+    val payload = pendingJsonContent ?: "[]"
+    pendingJsonContent = null
+    if (result.resultCode != Activity.RESULT_OK) {
+      invoke.resolve(JSObject().apply {
+        put("saved", false)
+        put("cancelled", true)
+      })
+      return
+    }
+    val uri = result.data?.data
+    if (uri == null) {
+      invoke.resolve(JSObject().apply {
+        put("saved", false)
+        put("cancelled", true)
+      })
+      return
+    }
+    val ctx = activity.applicationContext
+    stagingExecutor.execute {
+      try {
+        ctx.contentResolver.openOutputStream(uri)?.use { out ->
+          out.write(payload.toByteArray(Charsets.UTF_8))
+          out.flush()
+        } ?: run {
+          invoke.reject("Could not open output stream")
+          return@execute
+        }
+        invoke.resolve(JSObject().apply {
+          put("saved", true)
+          put("cancelled", false)
+          put("uri", uri.toString())
+        })
+      } catch (t: Throwable) {
+        invoke.reject("Failed to write JSON export: ${t.message ?: t.javaClass.simpleName}")
+      }
+    }
+  }
+
+  private fun resolveTreeLabel(context: Context, treeUri: Uri): String {
+    try {
+      val docId = DocumentsContract.getTreeDocumentId(treeUri)
+      val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+      context.contentResolver.query(
+        docUri,
+        arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+        null,
+        null,
+        null
+      )?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val idx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+          val name = if (idx >= 0) cursor.getString(idx) else null
+          if (!name.isNullOrBlank()) return name
+        }
+      }
+    } catch (_: Throwable) {
+      // Fall back to URI segment below.
+    }
+    val last = try {
+      DocumentsContract.getTreeDocumentId(treeUri)
+    } catch (_: Throwable) {
+      treeUri.lastPathSegment ?: "Selected Folder"
+    }
+    return last.substringAfter(':').ifBlank { last }
+  }
+
+  private fun dirSizeBytes(dir: File): Long {
+    if (!dir.exists()) return 0L
+    var total = 0L
+    dir.walkTopDown().forEach { f ->
+      if (f.isFile) total += f.length()
+    }
+    return total
   }
 
   @Command
