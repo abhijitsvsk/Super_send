@@ -16,6 +16,11 @@ pub enum InboxEvent {
         node_id: String,
         display_name: String,
     },
+    PeerNeedsRepair {
+        peer_id: String,
+        peer_name: String,
+        reason: String,
+    },
     MessageReceived {
         message_id: String,
         peer_id: String,

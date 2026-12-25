@@ -1,0 +1,29 @@
+appId: dev.localinbox.app
+env:
+  PAIR_TICKET: ""
+---
+- launchApp:
+    clearState: false
+- extendedWaitUntil:
+    visible: "Super Send"
+    timeout: 15000
+- tapOn: "Pair Device"
+- extendedWaitUntil:
+    visible: "Pair a Device"
+    timeout: 10000
+- tapOn: "Scan / Paste Ticket"
+- tapOn:
+    id: ""
+    text: "localinbox://pair/.*"
+- inputText: ${PAIR_TICKET}
+- hideKeyboard
+- tapOn: "Pair Now"
+- extendedWaitUntil:
+    visible: "Verify this 6-digit code.*"
+    timeout: 15000
+- takeScreenshot: "01_paired_sas"
+- tapOn: "Done"
+- extendedWaitUntil:
+    visible: "Companion.*"
+    timeout: 10000
+- takeScreenshot: "01_chat_paired"

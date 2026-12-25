@@ -73,7 +73,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Run Maestro flows on Android phone emulator
+      - name: Run Maestro flows & strict R8 logcat crash gate on Android emulator
         uses: ReactiveCircus/android-emulator-runner@v2
         with:
           api-level: 35
@@ -87,8 +87,22 @@ jobs:
             export PATH="$PATH:$HOME/.maestro/bin"
             APK="src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk"
             adb install -r "$APK"
+            adb shell pm grant dev.localinbox.app android.permission.CAMERA || true
+            adb shell pm grant dev.localinbox.app android.permission.POST_NOTIFICATIONS || true
+            adb logcat -c
             mkdir -p maestro-artifacts
-            maestro test tests/maestro --test-output-dir maestro-artifacts
+            maestro test tests/maestro/smoke_test.yaml tests/maestro/02_settings_and_theme.yaml tests/maestro/03_qr_scanner_r8_check.yaml --test-output-dir maestro-artifacts
+            adb shell am force-stop dev.localinbox.app
+            adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT "https://example.com/ci-share" dev.localinbox.app/.MainActivity
+            sleep 3
+            adb logcat -d -v time > maestro-artifacts/r8_logcat.txt
+            if grep -E "(FATAL EXCEPTION|ClassNotFoundException|NoSuchMethodError|ForegroundServiceDidNotStartInTimeException|ANR in dev\.localinbox\.app)" maestro-artifacts/r8_logcat.txt | grep -E "(localinbox|barcodescanner|mlkit|tauri|FATAL|ANR)"; then
+              echo "R8 LOGCAT CRASH GATE FAILED"
+              exit 1
+            fi
+            echo "Two-APK in-place upgrade smoke (re-install check)"
+            adb install -r "$APK"
+            maestro test tests/maestro/smoke_test.yaml --test-output-dir maestro-artifacts/post-upgrade
 
       - name: Upload Maestro screenshots & reports
         if: always()
@@ -127,9 +141,23 @@ jobs:
         with:
           workspaces: ". -> target"
 
-      - name: Build Windows Super Send executable
-        working-directory: src-tauri
-        run: npx --yes @tauri-apps/cli@2 build --no-bundle --ci
+      - name: Build Windows Super Send executable & bench-cli
+        run: |
+          cargo build --release -p bench-cli
+          cd src-tauri
+          npx --yes @tauri-apps/cli@2 build --no-bundle --ci
+
+      - name: Install tauri-driver & matching msedgedriver
+        run: |
+          cargo install tauri-driver --locked
+          cargo install --git https://github.com/chippers/msedgedriver-tool
+          & "$HOME/.cargo/bin/msedgedriver-tool.exe"
+          $PWD.Path >> $env:GITHUB_PATH
+
+      - name: Run Windows real WebView2 E2E (tauri-driver + WebdriverIO)
+        run: |
+          pnpm --dir tests/desktop-e2e install
+          pnpm --dir tests/desktop-e2e test
 
       - name: Upload Windows executable
         uses: actions/upload-artifact@v4

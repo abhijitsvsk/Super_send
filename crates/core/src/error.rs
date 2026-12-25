@@ -22,6 +22,9 @@ pub enum InboxError {
     #[error("untrusted peer: {0}")]
     UntrustedPeer(String),
 
+    #[error("this device needs re-pairing: {0}")]
+    PeerNeedsRepair(String),
+
     #[error("pairing failed: {0}")]
     Pairing(String),
 

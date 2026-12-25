@@ -20,10 +20,13 @@
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
 
-# Keep Tauri 2 Android plugin classes, @Command methods, and @InvokeArg models under R8 shrinking.
+# Keep Tauri 2 Android plugin classes, @Command / callback methods, and @InvokeArg models under R8 full mode.
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -keep @app.tauri.annotation.TauriPlugin class * {
     public <init>(android.app.Activity);
     @app.tauri.annotation.Command *;
+    @app.tauri.annotation.PermissionCallback *;
+    @app.tauri.annotation.ActivityCallback *;
     public void load(android.webkit.WebView);
     public void onNewIntent(android.content.Intent);
 }
@@ -38,10 +41,13 @@
 -keep class dev.localinbox.app.TransferForegroundService { *; }
 -keep class dev.localinbox.app.UpdateInstallReceiver { *; }
 
-# Keep barcode-scanner ML Kit / CameraX classes under R8 shrinking.
+# Keep barcode-scanner plugin, ML Kit & CameraX classes under R8 full mode.
+-keep class app.tauri.barcodescanner.** { *; }
+-keep class com.google.mlkit.** { *; }
 -keep class com.google.android.gms.** { *; }
 -keep class androidx.camera.** { *; }
 -dontwarn androidx.camera.**
+-dontwarn com.google.mlkit.**
 -keepclasseswithmembernames class * {
     native <methods>;
 }

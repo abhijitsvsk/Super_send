@@ -14,6 +14,13 @@
   let errorMsg = $state<string | null>(null);
   let shakeKey = $state(0);
   let pairedSas = $state<{ name: string; sas: string } | null>(null);
+  let permDenied = $state(false);
+  let nativeScanning = $state(false);
+  let webScanning = $state(false);
+  let videoEl = $state<HTMLVideoElement | null>(null);
+  let canvasEl = $state<HTMLCanvasElement | null>(null);
+  let mediaStream: MediaStream | null = null;
+  let scanRaf: number | null = null;
 
   $effect(() => {
     if (store.pairingOpen && !ticket && !loadingTicket) {
@@ -78,32 +85,140 @@
     }
   }
 
+  async function cancelNativeScan() {
+    try {
+      const mod = await import("@tauri-apps/plugin-barcode-scanner");
+      await mod.cancel();
+    } catch {
+      // ignore
+    } finally {
+      nativeScanning = false;
+      document.documentElement.classList.remove("qr-scan-active");
+    }
+  }
+
+  function stopWebScanner() {
+    if (scanRaf !== null) {
+      cancelAnimationFrame(scanRaf);
+      scanRaf = null;
+    }
+    if (mediaStream) {
+      mediaStream.getTracks().forEach((t) => t.stop());
+      mediaStream = null;
+    }
+    webScanning = false;
+  }
+
+  async function startOfflineWebScanner(preserveNotice = false) {
+    if (!preserveNotice) errorMsg = null;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      errorMsg = "Camera unavailable in this view. Paste the ticket instead.";
+      return;
+    }
+    try {
+      const jsQR = (await import("jsqr")).default;
+      mediaStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: "environment" } },
+        audio: false,
+      });
+      webScanning = true;
+      await new Promise((r) => requestAnimationFrame(() => r(null)));
+      if (!videoEl || !canvasEl) {
+        stopWebScanner();
+        return;
+      }
+      videoEl.srcObject = mediaStream;
+      await videoEl.play();
+      const ctx = canvasEl.getContext("2d", { willReadFrequently: true });
+      const tick = () => {
+        if (!webScanning || !videoEl || !canvasEl || !ctx) return;
+        if (videoEl.readyState >= videoEl.HAVE_ENOUGH_DATA) {
+          canvasEl.width = videoEl.videoWidth;
+          canvasEl.height = videoEl.videoHeight;
+          ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
+          const img = ctx.getImageData(0, 0, canvasEl.width, canvasEl.height);
+          const decoded = jsQR(img.data, img.width, img.height);
+          if (decoded?.data) {
+            stopWebScanner();
+            void submitPair(decoded.data);
+            return;
+          }
+        }
+        scanRaf = requestAnimationFrame(tick);
+      };
+      scanRaf = requestAnimationFrame(tick);
+    } catch (e) {
+      stopWebScanner();
+      errorMsg = `Offline camera scanner unavailable: ${String(e)}. Use Paste Ticket instead.`;
+    }
+  }
+
+  async function openCameraSettings() {
+    try {
+      const mod = await import("@tauri-apps/plugin-barcode-scanner");
+      await mod.openAppSettings();
+    } catch (e) {
+      errorMsg = `Could not open app settings: ${String(e)}`;
+    }
+  }
+
   async function scanQr() {
+    errorMsg = null;
+    permDenied = false;
     try {
       const mod = await import("@tauri-apps/plugin-barcode-scanner");
       const perm = await mod.checkPermissions();
       if (perm !== "granted") {
         const req = await mod.requestPermissions();
         if (req !== "granted") {
+          permDenied = true;
           errorMsg = "Camera permission is needed to scan QR codes.";
           return;
         }
       }
-      const result = await mod.scan({ windowed: false, formats: [mod.Format.QRCode] });
+      nativeScanning = true;
+      document.documentElement.classList.add("qr-scan-active");
+      const result = await mod.scan({ windowed: true, formats: [mod.Format.QRCode] });
       if (result?.content) {
         await submitPair(result.content);
       }
     } catch (e) {
-      errorMsg = `QR scanner unavailable: ${String(e)}`;
+      const msg = String(e);
+      if (!msg.toLowerCase().includes("cancel")) {
+        // Fallback automatically to 100% offline in-app jsqr decoder when native ML Kit fails/missing.
+        errorMsg = `Native scanner failed (${msg}). Starting offline scanner…`;
+        nativeScanning = false;
+        document.documentElement.classList.remove("qr-scan-active");
+        await startOfflineWebScanner(true);
+        return;
+      }
+    } finally {
+      nativeScanning = false;
+      document.documentElement.classList.remove("qr-scan-active");
     }
   }
 
   function close() {
+    stopWebScanner();
+    if (nativeScanning) {
+      void cancelNativeScan();
+    }
     store.pairingOpen = false;
   }
 </script>
 
 {#if store.pairingOpen}
+  {#if nativeScanning}
+    <div class="native-scan-overlay" role="dialog" aria-modal="true" aria-label="Scanning QR Code">
+      <div class="scan-reticle" aria-hidden="true"></div>
+      <div class="scan-footer">
+        <p>Point your camera at the QR code on the other device</p>
+        <button type="button" class="btn-secondary" onclick={cancelNativeScan}>
+          Cancel Scan
+        </button>
+      </div>
+    </div>
+  {:else}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="backdrop anim-modal-backdrop" onclick={close}>
@@ -187,11 +302,27 @@
         </div>
       {:else}
         <div class="enter-panel">
-          {#if store.isAndroid}
+          {#if webScanning}
+            <div class="web-scan-box">
+              <video bind:this={videoEl} playsinline muted></video>
+              <canvas bind:this={canvasEl} class="hidden-canvas"></canvas>
+              <button type="button" class="btn-secondary" onclick={stopWebScanner}>
+                Cancel Offline Scan
+              </button>
+            </div>
+          {:else if store.isAndroid}
             <button type="button" class="btn-primary scan-btn" onclick={scanQr}>
               <Icon name="camera" size={17} />
               Scan QR Code
             </button>
+            <button type="button" class="btn-secondary" onclick={() => startOfflineWebScanner()}>
+              Use Offline Camera Scanner
+            </button>
+            {#if permDenied}
+              <button type="button" class="btn-secondary" onclick={openCameraSettings}>
+                Open App Settings (Camera)
+              </button>
+            {/if}
             <div class="or-line"><span>or paste ticket</span></div>
           {/if}
 
@@ -228,9 +359,81 @@
       {/if}
     </div>
   </div>
+  {/if}
 {/if}
 
 <style>
+  :global(html.qr-scan-active),
+  :global(html.qr-scan-active body),
+  :global(html.qr-scan-active #app),
+  :global(html.qr-scan-active .shell),
+  :global(html.qr-scan-active .pane-list),
+  :global(html.qr-scan-active .pane-chat),
+  :global(html.qr-scan-active .sidebar) {
+    background: transparent !important;
+  }
+  :global(html.qr-scan-active .shell) {
+    visibility: hidden !important;
+  }
+
+  .native-scan-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: transparent;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    padding: 48px 20px 32px;
+  }
+
+  .scan-reticle {
+    width: 240px;
+    height: 240px;
+    margin-top: 8vh;
+    border: 3px solid #f7f4ec;
+    border-radius: 18px;
+    box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.35);
+    pointer-events: none;
+  }
+
+  .scan-footer {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    background: rgba(18, 18, 22, 0.88);
+    color: #f7f4ec;
+    padding: 12px 16px;
+    border-radius: var(--radius-md);
+    width: 100%;
+    max-width: 340px;
+    text-align: center;
+  }
+
+  .scan-footer p {
+    margin: 0;
+    font-size: 13px;
+  }
+
+  .web-scan-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .web-scan-box video {
+    width: 100%;
+    max-height: 280px;
+    border-radius: var(--radius-sm);
+    background: #000;
+    object-fit: cover;
+  }
+
+  .hidden-canvas {
+    display: none;
+  }
   .backdrop {
     position: fixed;
     inset: 0;

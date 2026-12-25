@@ -5,6 +5,7 @@
 
   const peer = $derived(store.activePeer);
   const online = $derived(peer ? Boolean(store.onlineMap[peer.node_id]) : false);
+  const repairReason = $derived(peer ? store.repairNeededByPeer[peer.node_id] : null);
 
   let searchInput = $state<HTMLInputElement | null>(null);
 
@@ -103,6 +104,20 @@
     </button>
   </div>
 </header>
+
+{#if peer && repairReason}
+  <div class="repair-banner" role="alert">
+    <div class="repair-copy">
+      <Icon name="alert" size={16} />
+      <span>
+        <strong>Re-pair needed:</strong> {peer.display_name} no longer trusts this device.
+      </span>
+    </div>
+    <button type="button" class="repair-btn" onclick={() => (store.pairingOpen = true)}>
+      Re-pair Now
+    </button>
+  </div>
+{/if}
 
 {#if store.searchOpen}
   <div class="search-bar">
@@ -250,6 +265,37 @@
   .icon-btn.active {
     background: var(--bg-hover);
     color: var(--ink);
+  }
+
+  .repair-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 14px;
+    background: var(--status-error-bg);
+    border-bottom: 1.5px solid var(--status-error);
+    color: var(--status-error);
+    font-size: 12.5px;
+    flex-wrap: wrap;
+  }
+
+  .repair-copy {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .repair-btn {
+    border: 1.5px solid var(--status-error);
+    background: var(--bg-surface);
+    color: var(--ink);
+    font-weight: 700;
+    font-size: 12px;
+    padding: 5px 11px;
+    border-radius: var(--radius-sm);
+    white-space: nowrap;
   }
 
   .search-bar {

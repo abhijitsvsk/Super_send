@@ -40,6 +40,21 @@ enum Commands {
         #[arg(long, default_value = "bbr3")]
         mode: String,
     },
+    /// Start a headless controllable companion peer for Desktop/Android E2E tests.
+    /// Reads line-delimited JSON commands from stdin and prints JSON events/replies to stdout.
+    TestPeer {
+        #[arg(long, default_value = "TestPeer · Laptop")]
+        name: String,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        download_dir: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        listen_port: u16,
+        /// Optional host IP rewrite for Android Emulator (`10.0.2.2`) pairing tickets.
+        #[arg(long)]
+        ticket_ip: Option<String>,
+    },
 }
 
 fn parse_mode(s: &str) -> CongestionMode {
@@ -79,6 +94,15 @@ async fn main() -> Result<()> {
             println!("Listening (strictly offline, RelayMode::Disabled). Press Ctrl+C to stop.");
             tokio::signal::ctrl_c().await?;
             svc.shutdown().await?;
+        }
+        Commands::TestPeer {
+            name,
+            data_dir,
+            download_dir,
+            listen_port,
+            ticket_ip,
+        } => {
+            run_test_peer(name, data_dir, download_dir, listen_port, ticket_ip).await?;
         }
     }
     Ok(())
@@ -201,5 +225,130 @@ async fn run_loopback(size_mb: u64, runs: usize, mode: CongestionMode) -> Result
 
     sender.shutdown().await?;
     receiver.shutdown().await?;
+    Ok(())
+}
+
+async fn run_test_peer(
+    name: String,
+    data_dir: PathBuf,
+    download_dir: PathBuf,
+    listen_port: u16,
+    ticket_ip: Option<String>,
+) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut cfg = CoreConfig::default_for(&name);
+    cfg.data_dir = data_dir;
+    cfg.download_dir = download_dir;
+    cfg.listen_port = listen_port;
+    cfg.enable_mdns = false;
+    cfg.beacon_port = None;
+    cfg.auto_accept_paired = true;
+
+    let key_path = cfg.key_fallback_path();
+    let svc = InboxService::start_with_file_key(cfg, &key_path).await?;
+
+    let mut rx = svc.subscribe();
+    let ev_task = tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            if let Ok(line) = serde_json::to_string(&ev) {
+                println!("{line}");
+                let _ = std::io::stdout().flush();
+            }
+        }
+    });
+
+    let make_ticket = |override_ip: Option<&str>| -> Result<String> {
+        let (mut t, encoded) = svc.create_pairing_ticket()?;
+        if let Some(ip_str) = override_ip {
+            let ip: std::net::IpAddr = ip_str.parse()?;
+            let port = t.direct_addrs.first().map(|s| s.port()).unwrap_or(listen_port);
+            t.direct_addrs = vec![std::net::SocketAddr::new(ip, port)];
+            Ok(t.encode()?)
+        } else {
+            Ok(encoded)
+        }
+    };
+
+    let initial_ticket = make_ticket(ticket_ip.as_deref())?;
+    let ready = serde_json::json!({
+        "ready": true,
+        "node_id": svc.node_id().to_string(),
+        "local_addrs": svc.local_addrs().iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        "ticket": initial_ticket,
+    });
+    println!("{ready}");
+    let _ = std::io::stdout().flush();
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(cmd) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            println!("{}", serde_json::json!({"ok": false, "error": "invalid json"}));
+            continue;
+        };
+        let op = cmd.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+        let resp = match op {
+            "ticket" => {
+                let ip = cmd.get("ip").and_then(|v| v.as_str()).or(ticket_ip.as_deref());
+                match make_ticket(ip) {
+                    Ok(t) => serde_json::json!({"ok": true, "ticket": t}),
+                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+                }
+            }
+            "pair" => {
+                let t = cmd.get("ticket").and_then(|v| v.as_str()).unwrap_or("");
+                match svc.pair_with_ticket(t).await {
+                    Ok((peer, sas)) => serde_json::json!({"ok": true, "peer": peer, "sas": sas}),
+                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+                }
+            }
+            "send_text" => {
+                let pid = cmd.get("peer_id").and_then(|v| v.as_str()).unwrap_or("");
+                let body = cmd.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                match svc.send_text_message(pid, body, None).await {
+                    Ok(m) => serde_json::json!({"ok": true, "message": m}),
+                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+                }
+            }
+            "send_file" => {
+                let pid = cmd.get("peer_id").and_then(|v| v.as_str()).unwrap_or("");
+                let path = PathBuf::from(cmd.get("path").and_then(|v| v.as_str()).unwrap_or(""));
+                let caption = cmd.get("caption").and_then(|v| v.as_str()).unwrap_or("");
+                match svc.send_file_message(pid, &path, caption).await {
+                    Ok(m) => serde_json::json!({"ok": true, "message": m}),
+                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+                }
+            }
+            "unpair" => {
+                let pid = cmd.get("peer_id").and_then(|v| v.as_str()).unwrap_or("");
+                match svc.db().unpair_peer(pid).await {
+                    Ok(_) => serde_json::json!({"ok": true}),
+                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+                }
+            }
+            "list_messages" => {
+                let pid = cmd.get("peer_id").and_then(|v| v.as_str()).unwrap_or("");
+                match svc.db().list_messages(pid, None, 100).await {
+                    Ok(ms) => serde_json::json!({"ok": true, "messages": ms}),
+                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+                }
+            }
+            "shutdown" => {
+                println!("{}", serde_json::json!({"ok": true}));
+                let _ = std::io::stdout().flush();
+                break;
+            }
+            _ => serde_json::json!({"ok": false, "error": format!("unknown cmd: {op}")}),
+        };
+        println!("{resp}");
+        let _ = std::io::stdout().flush();
+    }
+
+    ev_task.abort();
+    svc.shutdown().await?;
     Ok(())
 }

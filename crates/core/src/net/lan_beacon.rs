@@ -15,7 +15,6 @@
 //! - The **actual OS-observed UDP source IP** is always used (never an IP inside the payload),
 //!   preventing LAN IP-spoofing redirection.
 
-use crate::config::DEFAULT_BEACON_PORT;
 use crate::net::hotspot::is_local_ip;
 use chrono::Utc;
 use iroh::{EndpointId, SecretKey, Signature};
@@ -89,12 +88,17 @@ pub fn verify_beacon(
     Some((remote_id, SocketAddr::new(src_ip, packet.port)))
 }
 
-/// Computes local-only IPv4 broadcast targets (`255.255.255.255` + each `/24` directed broadcast).
-pub fn broadcast_targets(local_addrs: &[SocketAddr], gateways: &[IpAddr]) -> Vec<SocketAddr> {
+/// Computes local-only IPv4 broadcast targets (`255.255.255.255` + each `/24` directed broadcast)
+/// for the supplied `target_port`.
+pub fn broadcast_targets(
+    local_addrs: &[SocketAddr],
+    gateways: &[IpAddr],
+    target_port: u16,
+) -> Vec<SocketAddr> {
     let mut targets = BTreeSet::new();
     targets.insert(SocketAddr::V4(SocketAddrV4::new(
         Ipv4Addr::BROADCAST,
-        DEFAULT_BEACON_PORT,
+        target_port,
     )));
     for ip in local_addrs
         .iter()
@@ -106,7 +110,7 @@ pub fn broadcast_targets(local_addrs: &[SocketAddr], gateways: &[IpAddr]) -> Vec
                 let [a, b, c, _] = v4.octets();
                 targets.insert(SocketAddr::V4(SocketAddrV4::new(
                     Ipv4Addr::new(a, b, c, 255),
-                    DEFAULT_BEACON_PORT,
+                    target_port,
                 )));
             }
         }
@@ -140,6 +144,7 @@ pub async fn bind_beacon_socket(port: u16) -> std::io::Result<(tokio::net::UdpSo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_BEACON_PORT;
 
     #[test]
     fn signs_verifies_and_rejects_bad_beacons() {
@@ -212,6 +217,7 @@ mod tests {
         let targets = broadcast_targets(
             &[SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 21)), 42424)],
             &[IpAddr::V4(Ipv4Addr::new(10, 20, 215, 1))],
+            DEFAULT_BEACON_PORT,
         );
         assert!(targets.contains(&"255.255.255.255:42425".parse().unwrap()));
         assert!(targets.contains(&"192.168.1.255:42425".parse().unwrap()));

@@ -1,0 +1,16 @@
+appId: dev.localinbox.app
+---
+- launchApp:
+    clearState: false
+- extendedWaitUntil:
+    visible: "Super Send"
+    timeout: 15000
+- tapOn: "Settings"
+- extendedWaitUntil:
+    visible: "This Device"
+    timeout: 10000
+- assertVisible: "Local Address"
+- tapOn: "Light"
+- takeScreenshot: "02_settings_light"
+- tapOn: "Dark"
+- tapOn: "Close settings"

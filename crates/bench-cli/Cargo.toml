@@ -11,6 +11,7 @@ blake3.workspace = true
 clap = { version = "4", features = ["derive"] }
 local-inbox-core = { path = "../core" }
 rand.workspace = true
+serde_json.workspace = true
 tempfile = "3"
 tokio.workspace = true
 tracing-subscriber.workspace = true

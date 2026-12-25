@@ -1,4 +1,4 @@
-use crate::config::{CoreConfig, DEFAULT_BEACON_PORT, DEFAULT_LISTEN_PORT};
+use crate::config::{CoreConfig, DEFAULT_LISTEN_PORT};
 use crate::db::messages::{classify_kind, extract_urls, AttachmentRecord, MessageRecord};
 use crate::db::peers::PeerRecord;
 use crate::db::transfers::TransferRecord;
@@ -61,8 +61,8 @@ pub fn is_supported_update_abi(abi: &str) -> bool {
     matches!(abi, "arm64-v8a" | "universal")
 }
 
-fn config_enable_beacon(cfg: &CoreConfig) -> bool {
-    cfg.enable_mdns
+fn config_enable_beacon(cfg: &CoreConfig) -> Option<u16> {
+    cfg.beacon_port
 }
 
 fn sanitize_kind(raw: &str) -> String {
@@ -277,9 +277,10 @@ impl InboxService {
         }
 
         // 3. Ed25519-signed local-only UDP LAN broadcast beacon (survives Wi-Fi extenders blocking mDNS).
-        if config_enable_beacon(&svc.inner.config) {
+        if let Some(beacon_port) = config_enable_beacon(&svc.inner.config) {
             let svc_beacon = svc.clone();
             let local_id = svc.node_id();
+            let explicit_targets = svc.inner.config.beacon_targets.clone();
             let bound_listen_port = svc
                 .inner
                 .endpoint
@@ -290,7 +291,7 @@ impl InboxService {
                 .unwrap_or(DEFAULT_LISTEN_PORT);
 
             let handle = tokio::spawn(async move {
-                let Ok((sock, listening)) = bind_beacon_socket(DEFAULT_BEACON_PORT).await else {
+                let Ok((sock, listening)) = bind_beacon_socket(beacon_port).await else {
                     tracing::warn!("failed to bind UDP LAN discovery beacon socket");
                     return;
                 };
@@ -309,11 +310,16 @@ impl InboxService {
                             bound_listen_port,
                             now_unix_secs(),
                         );
-                        let local_addrs = svc_beacon.local_addrs();
-                        let gateways = tokio::task::spawn_blocking(detect_default_gateways)
-                            .await
-                            .unwrap_or_default();
-                        for target in broadcast_targets(&local_addrs, &gateways) {
+                        let targets = if let Some(custom) = &explicit_targets {
+                            custom.clone()
+                        } else {
+                            let local_addrs = svc_beacon.local_addrs();
+                            let gateways = tokio::task::spawn_blocking(detect_default_gateways)
+                                .await
+                                .unwrap_or_default();
+                            broadcast_targets(&local_addrs, &gateways, beacon_port)
+                        };
+                        for target in targets {
                             let _ = sock.send_to(&raw, target).await;
                         }
                     };
@@ -860,9 +866,25 @@ impl InboxService {
 
     async fn flush_queued_messages(&self, peer_id: &str) -> Result<usize> {
         let queued = self.inner.db.list_queued_messages(peer_id, 50).await?;
+        if queued.is_empty() {
+            return Ok(0);
+        }
+        let peer = self
+            .inner
+            .db
+            .get_peer(peer_id)
+            .await?
+            .ok_or_else(|| InboxError::NotFound(format!("peer {peer_id}")))?;
+        if !peer.trusted {
+            return Err(InboxError::UntrustedPeer(peer_id.to_string()));
+        }
+        let conn = self
+            .connect_peer_multi(&peer)
+            .await
+            .map_err(|e| InboxError::Network(format!("flush connect failed: {e}")))?;
         let mut sent = 0usize;
         for msg in queued {
-            if self.push_message_to_peer(&msg).await.is_ok() {
+            if self.push_message_on_conn(&conn, &peer, &msg).await.is_ok() {
                 sent += 1;
             } else {
                 break;
@@ -903,8 +925,19 @@ impl InboxService {
         send.finish().map_err(|e| InboxError::Network(e.to_string()))?;
 
         while let Some(frame) = read_frame(&mut recv).await? {
-            if let SyncFrame::Message { .. } = frame {
-                self.handle_incoming_message(peer_id, frame).await?;
+            match frame {
+                SyncFrame::Message { .. } => {
+                    self.handle_incoming_message(peer_id, frame).await?;
+                }
+                SyncFrame::Error { reason } if reason.to_lowercase().contains("untrusted") => {
+                    let _ = self.inner.events.send(InboxEvent::PeerNeedsRepair {
+                        peer_id: peer.node_id.clone(),
+                        peer_name: peer.display_name.clone(),
+                        reason: reason.clone(),
+                    });
+                    return Err(InboxError::PeerNeedsRepair(reason));
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -924,7 +957,15 @@ impl InboxService {
             .connect_peer_multi(&peer)
             .await
             .map_err(|e| InboxError::Network(format!("message connect failed: {e}")))?;
+        self.push_message_on_conn(&conn, &peer, msg).await
+    }
 
+    async fn push_message_on_conn(
+        &self,
+        conn: &Connection,
+        peer: &PeerRecord,
+        msg: &MessageRecord,
+    ) -> Result<()> {
         let (mut send, mut recv) = conn
             .open_bi()
             .await
@@ -958,15 +999,26 @@ impl InboxService {
         .await?;
         send.finish().map_err(|e| InboxError::Network(e.to_string()))?;
 
-        if let Some(SyncFrame::DeliveryAck { message_id, .. }) = read_frame(&mut recv).await? {
-            self.inner
-                .db
-                .update_delivery_state(&message_id, "delivered")
-                .await?;
-            let _ = self.inner.events.send(InboxEvent::MessageDelivered {
-                message_id,
-                peer_id: msg.peer_id.clone(),
-            });
+        match read_frame(&mut recv).await? {
+            Some(SyncFrame::DeliveryAck { message_id, .. }) => {
+                self.inner
+                    .db
+                    .update_delivery_state(&message_id, "delivered")
+                    .await?;
+                let _ = self.inner.events.send(InboxEvent::MessageDelivered {
+                    message_id,
+                    peer_id: msg.peer_id.clone(),
+                });
+            }
+            Some(SyncFrame::Error { reason }) if reason.to_lowercase().contains("untrusted") => {
+                let _ = self.inner.events.send(InboxEvent::PeerNeedsRepair {
+                    peer_id: msg.peer_id.clone(),
+                    peer_name: peer.display_name.clone(),
+                    reason: reason.clone(),
+                });
+                return Err(InboxError::PeerNeedsRepair(reason));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1137,11 +1189,8 @@ impl InboxService {
         self.inner.db.grant_update_blob(peer_id, &hash_hex).await?;
         self.inner.blob_access.authorize_peer(remote_id, hash);
 
-        let addr = self.build_endpoint_addr(&peer)?;
         let conn = self
-            .inner
-            .endpoint
-            .connect(addr, SYNC_ALPN)
+            .connect_peer_multi(&peer)
             .await
             .map_err(|e| InboxError::Network(format!("update offer connect failed: {e}")))?;
         let (mut send, mut recv) = conn
@@ -1168,9 +1217,27 @@ impl InboxService {
             Some(SyncFrame::UpdateAck {
                 accepted: false,
                 reason,
-            }) => Err(InboxError::Transfer(
-                reason.unwrap_or_else(|| "peer rejected update offer".into()),
-            )),
+            }) => {
+                let msg = reason.unwrap_or_else(|| "peer rejected update offer".into());
+                if msg.to_lowercase().contains("untrusted") {
+                    let _ = self.inner.events.send(InboxEvent::PeerNeedsRepair {
+                        peer_id: peer.node_id.clone(),
+                        peer_name: peer.display_name.clone(),
+                        reason: msg.clone(),
+                    });
+                    Err(InboxError::PeerNeedsRepair(msg))
+                } else {
+                    Err(InboxError::Transfer(msg))
+                }
+            }
+            Some(SyncFrame::Error { reason }) if reason.to_lowercase().contains("untrusted") => {
+                let _ = self.inner.events.send(InboxEvent::PeerNeedsRepair {
+                    peer_id: peer.node_id.clone(),
+                    peer_name: peer.display_name.clone(),
+                    reason: reason.clone(),
+                });
+                Err(InboxError::PeerNeedsRepair(reason))
+            }
             Some(SyncFrame::Error { reason }) => Err(InboxError::Transfer(reason)),
             other => Err(InboxError::Transfer(format!(
                 "unexpected update ack: {other:?}"
@@ -1335,18 +1402,27 @@ impl InboxService {
             }
         }
 
-        // 2. Cached DB addresses (+ fixed listen port variant on same non-loopback IP).
+        // 2. Cached DB addresses (never speculatively dial our own IP on :42424, which poisons iroh).
+        let my_ips: Vec<std::net::IpAddr> = self.local_addrs().into_iter().map(|s| s.ip()).collect();
         for sa in &peer.last_addrs {
             push_unique(*sa);
-            if sa.port() != DEFAULT_LISTEN_PORT && !sa.ip().is_loopback() {
+            if sa.port() != DEFAULT_LISTEN_PORT
+                && !sa.ip().is_loopback()
+                && !my_ips.contains(&sa.ip())
+                && self.inner.config.enable_gateway_fallback
+            {
                 push_unique(SocketAddr::new(sa.ip(), DEFAULT_LISTEN_PORT));
             }
         }
 
         // 3. Phone hotspot default gateway fallback (desktop connected to phone's SoftAP).
-        if let Ok(gateways) = tokio::task::spawn_blocking(detect_default_gateways).await {
-            for gw in gateways {
-                push_unique(SocketAddr::new(gw, DEFAULT_LISTEN_PORT));
+        if self.inner.config.enable_gateway_fallback {
+            if let Ok(gateways) = tokio::task::spawn_blocking(detect_default_gateways).await {
+                for gw in gateways {
+                    if !my_ips.contains(&gw) {
+                        push_unique(SocketAddr::new(gw, DEFAULT_LISTEN_PORT));
+                    }
+                }
             }
         }
 
@@ -1376,9 +1452,11 @@ impl InboxService {
                     break;
                 }
                 Ok(Err(e)) => {
+                    tracing::debug!(peer = %peer.node_id, %candidate, %e, "connect candidate failed");
                     last_err = Some(e.to_string());
                 }
                 Err(_) => {
+                    tracing::debug!(peer = %peer.node_id, %candidate, "connect candidate timed out");
                     last_err = Some(format!("timed out connecting to {candidate}"));
                 }
             }
@@ -1392,9 +1470,14 @@ impl InboxService {
             TransportAddr::Ip(sa) => Some(*sa),
             _ => None,
         }) {
-            // Only persist the actually verified remote SocketAddr so a speculative :42424
-            // can never poison MemoryLookup and cause UnknownIssuer against another node.
-            let merged = vec![sa];
+            // Only persist actually verified remote SocketAddrs (never speculative :42424),
+            // keeping up to 3 other known interface IPs behind `sa` for multi-NIC laptops.
+            let mut merged = vec![sa];
+            for existing in &peer.last_addrs {
+                if *existing != sa && is_local_ip(&existing.ip()) && merged.len() < 4 {
+                    merged.push(*existing);
+                }
+            }
             self.inner.memory_lookup.add_endpoint_info(EndpointAddr::from_parts(
                 id,
                 [TransportAddr::Ip(sa)],
@@ -1463,13 +1546,17 @@ impl ProtocolHandler for SyncProtocolHandler {
             TransportAddr::Ip(sa) if is_local_ip(&sa.ip()) => Some(*sa),
             _ => None,
         });
-        let (mut send, mut recv) = conn.accept_bi().await.map_err(AcceptError::from_err)?;
+        loop {
+            let (mut send, mut recv) = match conn.accept_bi().await {
+                Ok(pair) => pair,
+                Err(_) => return Ok(()),
+            };
 
-        let Some(frame) = read_frame(&mut recv).await.map_err(AcceptError::from_err)? else {
-            return Ok(());
-        };
+            let Some(frame) = read_frame(&mut recv).await.map_err(AcceptError::from_err)? else {
+                continue;
+            };
 
-        match frame {
+            match frame {
             SyncFrame::PairRequest {
                 device_name,
                 device_kind,
@@ -1519,7 +1606,7 @@ impl ProtocolHandler for SyncProtocolHandler {
                 ));
 
                 let _ = self.events.send(InboxEvent::PeerPaired {
-                    node_id: peer_str,
+                    node_id: peer_str.clone(),
                     display_name: device_name,
                 });
 
@@ -1565,6 +1652,7 @@ impl ProtocolHandler for SyncProtocolHandler {
                     )
                     .await;
                     let _ = send.finish();
+                    let _ = send.stopped().await;
                     return Ok(());
                 }
 
@@ -1689,7 +1777,15 @@ impl ProtocolHandler for SyncProtocolHandler {
                     .await
                     .map_err(AcceptError::from_err)?
                 {
+                    let _ = write_frame(
+                        &mut send,
+                        &SyncFrame::Error {
+                            reason: "untrusted peer".into(),
+                        },
+                    )
+                    .await;
                     let _ = send.finish();
+                    let _ = send.stopped().await;
                     return Ok(());
                 }
                 if let Some(sa) = remote_ip {
@@ -1814,7 +1910,7 @@ impl ProtocolHandler for SyncProtocolHandler {
                 }
 
                 let _ = self.events.send(InboxEvent::UpdateAvailable {
-                    peer_id: peer_str,
+                    peer_id: peer_str.clone(),
                     version_name,
                     version_code,
                     size_bytes,
@@ -1840,7 +1936,7 @@ impl ProtocolHandler for SyncProtocolHandler {
                 let _ = send.finish();
             }
         }
-        Ok(())
+        }
     }
 }
 
@@ -2201,6 +2297,8 @@ mod tests {
         c.download_dir = dir.join(format!("{name}-dl"));
         c.congestion_mode = CongestionMode::Bbr3;
         c.enable_mdns = false;
+        c.beacon_port = None;
+        c.enable_gateway_fallback = false;
         c.auto_accept_paired = auto_accept;
         c
     }

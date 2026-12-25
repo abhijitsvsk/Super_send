@@ -28,7 +28,7 @@
   // Desktop -> Android local OTA push state
   let otaApkPath = $state("");
   let otaVerName = $state("1.0.0");
-  let otaVerCode = $state("1006");
+  let otaVerCode = $state("1007");
   let otaAbi = $state("arm64-v8a");
   let otaSending = $state(false);
 

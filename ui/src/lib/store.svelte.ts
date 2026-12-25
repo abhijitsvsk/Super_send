@@ -44,6 +44,7 @@ class AppStore {
 
   peers = $state<PeerRecord[]>([]);
   onlineMap = $state<Record<string, boolean>>({});
+  repairNeededByPeer = $state<Record<string, string>>({});
   activePeerId = $state<string | null>(null);
   filterTab = $state<FilterTab>("all");
   searchQuery = $state("");
@@ -452,12 +453,24 @@ class AppStore {
 
   private async handleInboxEvent(ev: InboxEvent) {
     switch (ev.event) {
-      case "peer_paired":
+      case "peer_paired": {
+        const nextRepair = { ...this.repairNeededByPeer };
+        delete nextRepair[ev.node_id];
+        this.repairNeededByPeer = nextRepair;
         this.toast(`Paired with ${ev.display_name}`, "success");
         await this.refreshPeers();
         break;
+      }
       case "peer_online":
         this.onlineMap = { ...this.onlineMap, [ev.node_id]: true };
+        break;
+      case "peer_needs_repair":
+        this.repairNeededByPeer = {
+          ...this.repairNeededByPeer,
+          [ev.peer_id]: ev.reason || "The other device forgot this pairing.",
+        };
+        this.onlineMap = { ...this.onlineMap, [ev.peer_id]: false };
+        this.toast(`${ev.peer_name} needs re-pairing`, "error", 4500);
         break;
       case "message_received":
         if (ev.peer_id === this.activePeerId) {

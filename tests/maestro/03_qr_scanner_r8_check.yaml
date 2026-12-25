@@ -1,0 +1,23 @@
+appId: dev.localinbox.app
+---
+- launchApp:
+    clearState: false
+- extendedWaitUntil:
+    visible: "Super Send"
+    timeout: 15000
+- tapOn: "Pair Device"
+- extendedWaitUntil:
+    visible: "Pair a Device"
+    timeout: 10000
+- tapOn: "Scan / Paste Ticket"
+- assertVisible: "Scan QR Code"
+- assertVisible: "Use Offline Camera Scanner"
+- tapOn: "Scan QR Code"
+- extendedWaitUntil:
+    visible: "Cancel Scan|Cancel Offline Scan|Camera permission|Offline camera scanner"
+    timeout: 12000
+- takeScreenshot: "03_qr_scanner_r8"
+- tapOn:
+    text: "Cancel Scan|Cancel Offline Scan"
+    optional: true
+- tapOn: "Close pairing"

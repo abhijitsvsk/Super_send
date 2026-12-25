@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 /// Default fixed UDP listen port so restarts keep the same reachable address.
@@ -77,6 +78,12 @@ pub struct CoreConfig {
     pub enable_mdns: bool,
     /// Optional fixed UDP listen port (`0` = OS ephemeral port).
     pub listen_port: u16,
+    /// Optional local-only UDP broadcast beacon port (`None` disables beacon in isolated tests).
+    pub beacon_port: Option<u16>,
+    /// Optional explicit UDP beacon targets (used by isolated loopback tests instead of LAN broadcast).
+    pub beacon_targets: Option<Vec<SocketAddr>>,
+    /// Try OS default IPv4 gateway `:42424` as a fallback (phone hotspot SoftAP mode).
+    pub enable_gateway_fallback: bool,
     /// Auto-accept and auto-save files from already-paired trusted devices.
     pub auto_accept_paired: bool,
     /// Optional maximum byte size for auto-accept (`None` = unlimited).
@@ -111,6 +118,9 @@ impl CoreConfig {
             congestion_mode: CongestionMode::Bbr3,
             enable_mdns: true,
             listen_port: 0,
+            beacon_port: Some(DEFAULT_BEACON_PORT),
+            beacon_targets: None,
+            enable_gateway_fallback: true,
             auto_accept_paired: true,
             auto_accept_max_bytes: None,
         }

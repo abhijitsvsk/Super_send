@@ -100,6 +100,7 @@ export interface PeerDiagnostics {
 export type InboxEvent =
   | { event: "peer_paired"; node_id: string; display_name: string }
   | { event: "peer_online"; node_id: string; display_name: string }
+  | { event: "peer_needs_repair"; peer_id: string; peer_name: string; reason: string }
   | { event: "message_received"; message_id: string; peer_id: string; kind: string }
   | { event: "message_delivered"; message_id: string; peer_id: string }
   | ({ event: "transfer_progress" } & TransferProgressState)
