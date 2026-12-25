@@ -15,8 +15,18 @@
 
   async function submit() {
     const body = text.trim();
-    if (!body || sending) return;
+    const staged = store.stagedFiles;
+    if ((!body && staged.length === 0) || sending) return;
     sending = true;
+    if (staged.length > 0) {
+      const paths = staged.map((f) => f.path);
+      store.clearStagedFiles();
+      text = "";
+      if (textarea) textarea.style.height = "auto";
+      await store.sendFilePaths(paths, body);
+      sending = false;
+      return;
+    }
     const ok = await store.sendText(body);
     sending = false;
     if (ok) {
@@ -40,10 +50,8 @@
     const paths = await api.readClipboardFiles().catch(() => []);
     if (paths.length === 0) return false;
     lastPasteAt = Date.now();
-    const caption = text.trim();
-    text = "";
-    if (textarea) textarea.style.height = "auto";
-    await store.sendFilePaths(paths, caption);
+    store.stageFiles(paths);
+    textarea?.focus();
     return true;
   }
 
@@ -77,10 +85,9 @@
         try {
           const buf = await file.arrayBuffer();
           const stagedPath = await api.stagePastedImage(Array.from(new Uint8Array(buf)), file.type || "image/png");
-          const caption = text.trim();
-          text = "";
-          if (textarea) textarea.style.height = "auto";
-          await store.sendFilePaths([stagedPath], caption);
+          const previewUrl = URL.createObjectURL(file);
+          store.stageFiles([stagedPath], { [stagedPath]: previewUrl });
+          textarea?.focus();
         } catch (err) {
           store.toast(`Paste image failed: ${String(err)}`, "error");
         }
@@ -101,10 +108,8 @@
     try {
       const paths = await api.pickFiles(true);
       if (paths.length === 0) return;
-      const caption = text.trim();
-      text = "";
-      if (textarea) textarea.style.height = "auto";
-      await store.sendFilePaths(paths, caption);
+      store.stageFiles(paths);
+      textarea?.focus();
     } catch (e) {
       store.toast(`File picker error: ${String(e)}`, "error");
     }
@@ -137,6 +142,41 @@
               class="chip-x"
               onclick={() => store.dismissShare(idx)}
               aria-label="Dismiss shared item"
+            >
+              <Icon name="close" size={12} />
+            </button>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
+
+  {#if store.stagedFiles.length > 0}
+    <div class="staged-tray anim-bubble" aria-label="Draft attachments">
+      <div class="share-head">
+        <strong>
+          {store.stagedFiles.length === 1
+            ? "1 attachment ready"
+            : `${store.stagedFiles.length} attachments ready`}
+        </strong>
+        <button type="button" class="link-btn" onclick={() => store.clearStagedFiles()}>
+          Clear
+        </button>
+      </div>
+      <div class="share-items">
+        {#each store.stagedFiles as item (item.path)}
+          <div class="share-chip staged-chip">
+            {#if item.previewUrl}
+              <img class="staged-thumb" src={item.previewUrl} alt={item.name} />
+            {:else}
+              <Icon name="file" size={14} />
+            {/if}
+            <span class="share-label" title={item.name}>{item.name}</span>
+            <button
+              type="button"
+              class="chip-x"
+              onclick={() => store.removeStagedFile(item.path)}
+              aria-label={`Remove ${item.name}`}
             >
               <Icon name="close" size={12} />
             </button>
@@ -188,14 +228,16 @@
       oninput={autoSize}
       onkeydown={onKeyDown}
       rows="1"
-      placeholder={`Message ${store.activeTitle} or drop files…`}
+      placeholder={store.stagedFiles.length > 0
+        ? "Add a caption…"
+        : `Message ${store.activeTitle} or drop files…`}
       aria-label="Message input"
     ></textarea>
 
     <button
       type="submit"
       class="send-btn"
-      disabled={sending || !text.trim()}
+      disabled={sending || (!text.trim() && store.stagedFiles.length === 0)}
       aria-label="Send message"
       title="Send"
     >
@@ -280,6 +322,28 @@
     display: grid;
     place-items: center;
     padding: 2px;
+  }
+
+  .staged-tray {
+    max-width: 820px;
+    margin: 0 auto 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-canvas);
+    border: 1.5px dashed var(--accent-border);
+  }
+
+  .staged-chip {
+    padding: 4px 6px 4px 6px;
+  }
+
+  .staged-thumb {
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    object-fit: cover;
+    border: 1px solid var(--border-strong);
+    flex-shrink: 0;
   }
 
   .reply-bar {

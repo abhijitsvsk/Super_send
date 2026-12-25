@@ -71,6 +71,7 @@ class AppStore {
   loadingMessages = $state(false);
 
   pendingShares = $state<SharedItem[]>([]);
+  stagedFiles = $state<{ path: string; name: string; previewUrl?: string }[]>([]);
   pendingUpdate = $state<PendingUpdateOffer | null>(null);
   updateStatus = $state<string | null>(null);
   updateInstalling = $state(false);
@@ -446,6 +447,40 @@ class AppStore {
       this.toast(`Send failed: ${String(e)}`, "error");
       return false;
     }
+  }
+
+  stageFiles(paths: string[], previewUrls: Record<string, string> = {}) {
+    if (paths.length === 0) return;
+    const existing = new Set(this.stagedFiles.map((f) => f.path));
+    const additions: { path: string; name: string; previewUrl?: string }[] = [];
+    for (const rawPath of paths) {
+      if (!rawPath || existing.has(rawPath)) continue;
+      existing.add(rawPath);
+      const parts = rawPath.split(/[\\/]/);
+      const rawName = parts[parts.length - 1] || rawPath;
+      const name = rawPath.startsWith("content://") ? "Selected file" : decodeURIComponent(rawName);
+      additions.push({ path: rawPath, name, previewUrl: previewUrls[rawPath] });
+    }
+    if (additions.length > 0) {
+      this.stagedFiles = [...this.stagedFiles, ...additions];
+    }
+  }
+
+  removeStagedFile(path: string) {
+    const target = this.stagedFiles.find((f) => f.path === path);
+    if (target?.previewUrl?.startsWith("blob:")) {
+      URL.revokeObjectURL(target.previewUrl);
+    }
+    this.stagedFiles = this.stagedFiles.filter((f) => f.path !== path);
+  }
+
+  clearStagedFiles() {
+    for (const item of this.stagedFiles) {
+      if (item.previewUrl?.startsWith("blob:")) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+    }
+    this.stagedFiles = [];
   }
 
   async sendFilePaths(paths: string[], caption = "") {

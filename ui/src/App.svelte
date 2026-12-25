@@ -35,7 +35,7 @@
             dragging = false;
             const paths = event.payload.paths;
             if (paths && paths.length > 0 && store.ready) {
-              void store.sendFilePaths(paths);
+              store.stageFiles(paths);
             }
           }
         })
