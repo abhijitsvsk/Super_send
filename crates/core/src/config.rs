@@ -88,6 +88,8 @@ pub struct CoreConfig {
     pub auto_accept_paired: bool,
     /// Optional maximum byte size for auto-accept (`None` = unlimited).
     pub auto_accept_max_bytes: Option<u64>,
+    /// Interval in seconds for automatic `iroh-blobs` garbage collection of deleted messages.
+    pub gc_interval_secs: u64,
 }
 
 impl CoreConfig {
@@ -127,6 +129,7 @@ impl CoreConfig {
             enable_gateway_fallback: true,
             auto_accept_paired: false,
             auto_accept_max_bytes: None,
+            gc_interval_secs: 10,
         }
     }
 }

@@ -28,7 +28,10 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use iroh_blobs::api::blobs::{AddPathOptions, ExportMode, ExportOptions, ImportMode};
 use iroh_blobs::api::downloader::DownloadProgressItem;
+use iroh_blobs::api::TempTag;
+use iroh_blobs::store::fs::options::Options as FsStoreOptions;
 use iroh_blobs::store::fs::FsStore;
+use iroh_blobs::store::{GcConfig, ProtectOutcome};
 use iroh_blobs::{BlobFormat, Hash};
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use std::collections::HashMap;
@@ -36,7 +39,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
@@ -215,6 +218,11 @@ struct Inner {
     events: broadcast::Sender<InboxEvent>,
     /// Authoritative non-lossy count of currently active send/receive transfers.
     active_transfer_count: Arc<AtomicUsize>,
+    gc_dirty: Arc<AtomicBool>,
+    gc_closing: Arc<AtomicBool>,
+    gc_shutdown: Arc<AtomicBool>,
+    gc_tick: Arc<AtomicU64>,
+    gc_parked_tags: Arc<Mutex<Vec<(TempTag, u64)>>>,
     /// Active attachment download cancellation channels keyed by `attachment_id`.
     active_download_cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     /// Wakes the LAN broadcast beacon loop immediately on send/resume/diagnose.
@@ -293,9 +301,107 @@ impl InboxService {
                 "off".to_string()
             }
         });
-        let store = FsStore::load(config.blob_store_dir())
+        let active_transfer_count = Arc::new(AtomicUsize::new(0));
+        // Start dirty so legacy orphaned blobs from older builds are reclaimed on the first GC tick.
+        let gc_dirty = Arc::new(AtomicBool::new(true));
+        let gc_closing = Arc::new(AtomicBool::new(false));
+        let gc_shutdown = Arc::new(AtomicBool::new(false));
+        let gc_tick = Arc::new(AtomicU64::new(0));
+        let gc_parked_tags: Arc<Mutex<Vec<(TempTag, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let gc_last_run = Arc::new(Mutex::new(Instant::now()));
+        let main_rt = tokio::runtime::Handle::current();
+        let blob_dir = config.blob_store_dir();
+        let mut store_opts = FsStoreOptions::new(&blob_dir);
+        {
+            let gc_db = db.clone();
+            let gc_active = active_transfer_count.clone();
+            let gc_dirty_cb = gc_dirty.clone();
+            let gc_closing_cb = gc_closing.clone();
+            let gc_shutdown_cb = gc_shutdown.clone();
+            let gc_tick_cb = gc_tick.clone();
+            let gc_parked_cb = gc_parked_tags.clone();
+            let gc_last_cb = gc_last_run.clone();
+            let gc_rt = main_rt.clone();
+            store_opts.gc = Some(GcConfig {
+                interval: Duration::from_secs(config.gc_interval_secs.max(1)),
+                add_protected: Some(Arc::new(move |protected| {
+                    let gc_db = gc_db.clone();
+                    let gc_active = gc_active.clone();
+                    let gc_dirty_cb = gc_dirty_cb.clone();
+                    let gc_closing_cb = gc_closing_cb.clone();
+                    let gc_shutdown_cb = gc_shutdown_cb.clone();
+                    let gc_tick_cb = gc_tick_cb.clone();
+                    let gc_parked_cb = gc_parked_cb.clone();
+                    let gc_last_cb = gc_last_cb.clone();
+                    let gc_rt = gc_rt.clone();
+                    Box::pin(async move {
+                        if gc_shutdown_cb.load(Ordering::SeqCst) {
+                            // `store.shutdown()` already ran; returning Continue lets `run_gc`
+                            // hit the closed store, break out of its loop, and drop the runtime.
+                            return ProtectOutcome::Continue;
+                        }
+                        if gc_closing_cb.load(Ordering::SeqCst) {
+                            return ProtectOutcome::Abort;
+                        }
+                        if gc_active.load(Ordering::SeqCst) > 0 {
+                            return ProtectOutcome::Abort;
+                        }
+                        let should_run = gc_dirty_cb.swap(false, Ordering::SeqCst)
+                            || gc_last_cb
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .elapsed()
+                                >= Duration::from_secs(300);
+                        if !should_run {
+                            return ProtectOutcome::Abort;
+                        }
+                        let this_tick = gc_tick_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                        // `iroh-blobs` runs GC on an internal Tokio runtime without IO enabled;
+                        // dispatch SQLite queries onto the main app runtime.
+                        let db_res = gc_rt
+                            .spawn(async move { gc_db.list_referenced_blob_hashes().await })
+                            .await;
+                        match db_res {
+                            Ok(Ok(hashes)) => {
+                                for h in hashes {
+                                    if let Ok(parsed) = Hash::from_str(&h) {
+                                        protected.insert(parsed);
+                                    }
+                                }
+                                // Keep TempTags parked after the SQLite snapshot window so no
+                                // concurrent commit + drop(add_tag) can race `gc_mark_task`.
+                                let mut parked = gc_parked_cb
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                parked.retain(|(_, committed_tick)| {
+                                    *committed_tick + 2 > this_tick
+                                });
+                                for (tag, _) in parked.iter() {
+                                    protected.insert(tag.hash());
+                                }
+                                *gc_last_cb.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Instant::now();
+                                ProtectOutcome::Continue
+                            }
+                            _ => {
+                                if !gc_closing_cb.load(Ordering::SeqCst) {
+                                    gc_dirty_cb.store(true, Ordering::SeqCst);
+                                }
+                                ProtectOutcome::Abort
+                            }
+                        }
+                    })
+                })),
+            });
+        }
+        let store = FsStore::load_with_opts(blob_dir.join("blobs.db"), store_opts)
             .await
             .map_err(|e| InboxError::Transfer(format!("failed to load FsStore: {e}")))?;
+        // Remove any legacy persistent auto-tags written by older builds so SQLite
+        // (`attachments` + `update_grant:*`) is the sole retention source of truth.
+        if let Err(err) = store.tags().delete_all().await {
+            tracing::warn!(%err, "failed to clear legacy blob tags on startup");
+        }
         let blob_access = BlobAccessController::default();
 
         let beacon_secret_key = secret_key.clone();
@@ -322,7 +428,6 @@ impl InboxService {
         }
 
         let (events, _) = broadcast::channel(256);
-        let active_transfer_count = Arc::new(AtomicUsize::new(0));
         let active_download_cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let beacon_poke = Arc::new(Notify::new());
@@ -384,6 +489,11 @@ impl InboxService {
                 _mdns: mdns.clone(),
                 events,
                 active_transfer_count,
+                gc_dirty,
+                gc_closing,
+                gc_shutdown,
+                gc_tick,
+                gc_parked_tags,
                 active_download_cancels,
                 beacon_poke: beacon_poke.clone(),
                 beacon_listening: beacon_listening.clone(),
@@ -705,6 +815,61 @@ impl InboxService {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::create_dir_all(&dir);
         before
+    }
+
+    /// Parks a committed `TempTag` until at least one full GC cycle starts and finishes after
+    /// SQLite commit, eliminating the TOCTOU window between `add_protected` and `gc_mark_task`.
+    fn park_committed_temp_tag(&self, tag: TempTag) {
+        let tick = self.inner.gc_tick.load(Ordering::SeqCst);
+        let mut parked = self
+            .inner
+            .gc_parked_tags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        parked.retain(|(_, t)| *t + 2 > tick);
+        parked.push((tag, tick));
+    }
+
+    /// Drops parked `TempTag`s for hashes that are no longer referenced in SQLite so immediate
+    /// delete-after-send is reclaimed on the very next GC tick.
+    async fn release_unreferenced_parked_tags(&self, candidates: &[String]) {
+        if candidates.is_empty() {
+            return;
+        }
+        let Ok(referenced) = self.inner.db.list_referenced_blob_hashes().await else {
+            return;
+        };
+        let ref_set: std::collections::HashSet<String> = referenced.into_iter().collect();
+        let drop_set: std::collections::HashSet<Hash> = candidates
+            .iter()
+            .filter(|h| !ref_set.contains(*h))
+            .filter_map(|h| Hash::from_str(h).ok())
+            .collect();
+        if drop_set.is_empty() {
+            return;
+        }
+        self.inner
+            .gc_parked_tags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(tag, _)| !drop_set.contains(&tag.hash()));
+    }
+
+    /// Deletes a message from SQLite and schedules `iroh-blobs` GC to reclaim any attachment
+    /// blob no longer referenced by SQLite or pinned by an active temp tag.
+    pub async fn delete_message(&self, message_id: &str) -> Result<bool> {
+        let hashes = self
+            .inner
+            .db
+            .list_message_attachment_hashes(message_id)
+            .await?;
+        let has_attachments = !hashes.is_empty();
+        self.inner.db.delete_message(message_id).await?;
+        if has_attachments {
+            self.release_unreferenced_parked_tags(&hashes).await;
+            self.inner.gc_dirty.store(true, Ordering::SeqCst);
+        }
+        Ok(has_attachments)
     }
 
     pub fn cancel_transfer(&self, attachment_id: &str) -> bool {
@@ -1070,10 +1235,11 @@ impl InboxService {
                 format: BlobFormat::Raw,
                 mode: import_mode,
             })
+            .temp_tag()
             .await
             .map_err(|e| InboxError::Transfer(format!("add_path failed: {e}")))?;
 
-        let hash = add_tag.hash;
+        let hash = add_tag.hash();
         let hash_hex = hash.to_string();
 
         if peer_id != "self" {
@@ -1141,6 +1307,7 @@ impl InboxService {
         };
 
         self.inner.db.insert_outgoing_message(&mut msg).await?;
+        self.park_committed_temp_tag(add_tag);
 
         if staged_copy {
             let _ = fs::remove_file(abs_path);
@@ -1570,12 +1737,25 @@ impl InboxService {
                 format: BlobFormat::Raw,
                 mode: ImportMode::Copy,
             })
+            .temp_tag()
             .await
             .map_err(|e| InboxError::Transfer(format!("add update APK failed: {e}")))?;
-        let hash = add_tag.hash;
+        let hash = add_tag.hash();
         let hash_hex = hash.to_string();
 
         self.inner.db.grant_update_blob(peer_id, &hash_hex).await?;
+        self.park_committed_temp_tag(add_tag);
+        let prev_refs: Vec<String> = self
+            .inner
+            .gc_parked_tags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(t, _)| t.hash().to_string())
+            .filter(|h| h != &hash_hex)
+            .collect();
+        self.release_unreferenced_parked_tags(&prev_refs).await;
+        self.inner.gc_dirty.store(true, Ordering::SeqCst);
         self.inner.blob_access.authorize_peer(remote_id, hash);
 
         let conn = self
@@ -1894,6 +2074,7 @@ impl InboxService {
     }
 
     pub async fn shutdown(self) -> Result<()> {
+        self.inner.gc_closing.store(true, Ordering::SeqCst);
         {
             let mut tasks = self.inner.bg_tasks.lock().unwrap_or_else(|e| e.into_inner());
             for handle in tasks.drain(..) {
@@ -1902,6 +2083,8 @@ impl InboxService {
         }
         self.inner._router.shutdown().await.ok();
         self.inner.endpoint.close().await;
+        self.inner.store.shutdown().await.ok();
+        self.inner.gc_shutdown.store(true, Ordering::SeqCst);
         self.inner.db.close().await;
         Ok(())
     }
@@ -3403,5 +3586,232 @@ mod tests {
 
         sender.shutdown().await.unwrap();
         receiver2.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blob_gc_reclaims_deleted_message_and_keeps_live_blob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = test_cfg(tmp.path(), "gc-node", false);
+        cfg.gc_interval_secs = 1;
+        let svc = InboxService::start_with_file_key(cfg, &tmp.path().join("gc-node.key"))
+            .await
+            .unwrap();
+
+        // Import >128 KB staged files (above inline threshold so they write .data files).
+        let stage_dir = tmp.path().join("shared_incoming");
+        fs::create_dir_all(&stage_dir).unwrap();
+        let orphan_file = stage_dir.join("orphan.bin");
+        let keep_file = stage_dir.join("keep.bin");
+        fs::write(&orphan_file, vec![0xABu8; 256 * 1024]).unwrap();
+        fs::write(&keep_file, vec![0xCDu8; 256 * 1024]).unwrap();
+
+        let orphan_msg = svc
+            .send_file_message_inner("self", &orphan_file, "to delete", true)
+            .await
+            .unwrap();
+        let keep_msg = svc
+            .send_file_message_inner("self", &keep_file, "to keep", true)
+            .await
+            .unwrap();
+
+        let orphan_hash = Hash::from_str(&orphan_msg.attachments[0].blake3_hash).unwrap();
+        let keep_hash = Hash::from_str(&keep_msg.attachments[0].blake3_hash).unwrap();
+        let orphan_data = svc
+            .inner
+            .config
+            .blob_store_dir()
+            .join("data")
+            .join(format!("{orphan_hash}.data"));
+        let keep_data = svc
+            .inner
+            .config
+            .blob_store_dir()
+            .join("data")
+            .join(format!("{keep_hash}.data"));
+        assert!(orphan_data.exists(), "orphan .data file should exist before GC");
+        assert!(keep_data.exists(), "keep .data file should exist before GC");
+        let before = svc.storage_stats().blobs_bytes;
+        assert!(before >= 500 * 1024, "expected both blobs on disk, got {before}");
+
+        // Delete orphan message; scheduled iroh-blobs GC must reclaim it.
+        assert!(svc.delete_message(&orphan_msg.id).await.unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if !svc.inner.store.blobs().has(orphan_hash).await.unwrap_or(true)
+                && !orphan_data.exists()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(
+            !svc.inner.store.blobs().has(orphan_hash).await.unwrap(),
+            "orphan blob must be removed after scheduled GC"
+        );
+        assert!(
+            !orphan_data.exists(),
+            "orphan .data file must be deleted from disk after scheduled GC"
+        );
+        assert!(
+            svc.inner.store.blobs().has(keep_hash).await.unwrap(),
+            "referenced blob must stay protected after GC"
+        );
+        assert!(keep_data.exists(), "referenced .data file must stay on disk");
+        let after_gc = svc.storage_stats().blobs_bytes;
+        assert!(
+            after_gc < before,
+            "expected blobs_bytes to shrink after GC (before={before}, after={after_gc})"
+        );
+
+        // Duplicate-referenced blob must survive deleting only one message.
+        // (`staged_copy = true` removes the staging file after import, so re-create it.)
+        fs::write(&keep_file, vec![0xCDu8; 256 * 1024]).unwrap();
+        let keep_msg_dup = svc
+            .send_file_message_inner("self", &keep_file, "dup ref", true)
+            .await
+            .unwrap();
+        assert_eq!(keep_msg_dup.attachments[0].blake3_hash, keep_msg.attachments[0].blake3_hash);
+        assert!(svc.delete_message(&keep_msg_dup.id).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(svc.inner.store.blobs().has(keep_hash).await.unwrap());
+        assert!(keep_data.exists());
+
+        // Deleting the last reference must reclaim its .data file on the next GC tick.
+        assert!(svc.delete_message(&keep_msg.id).await.unwrap());
+        let deadline2 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline2 {
+            if !svc.inner.store.blobs().has(keep_hash).await.unwrap_or(true)
+                && !keep_data.exists()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(!svc.inner.store.blobs().has(keep_hash).await.unwrap());
+        assert!(!keep_data.exists(), "last-ref .data file must be deleted by GC");
+        let after_all = svc.storage_stats().blobs_bytes;
+        assert!(
+            after_all < after_gc,
+            "expected blobs_bytes to shrink after deleting last ref (after_gc={after_gc}, after_all={after_all})"
+        );
+
+        svc.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_tags_and_update_grant_gc_behavior() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = test_cfg(tmp.path(), "legacy-gc", false);
+        cfg.gc_interval_secs = 1;
+        let key_path = tmp.path().join("legacy-gc.key");
+
+        // 1. Seed a legacy persistent auto-tag orphan AND two blobs (before InboxService starts).
+        let stage_dir = tmp.path().join("stage");
+        fs::create_dir_all(&stage_dir).unwrap();
+        let orphan_path = stage_dir.join("legacy_orphan.bin");
+        let grant1_path = stage_dir.join("update_v1.apk");
+        let grant2_path = stage_dir.join("update_v2.apk");
+        fs::write(&orphan_path, vec![0x11u8; 256 * 1024]).unwrap();
+        fs::write(&grant1_path, vec![0x22u8; 256 * 1024]).unwrap();
+        fs::write(&grant2_path, vec![0x33u8; 256 * 1024]).unwrap();
+
+        let (orphan_hash, grant1_hash, grant2_hash) = {
+            let legacy_store = FsStore::load(cfg.blob_store_dir()).await.unwrap();
+            let o = legacy_store
+                .blobs()
+                .add_path_with_opts(AddPathOptions {
+                    path: fs::canonicalize(&orphan_path).unwrap(),
+                    format: BlobFormat::Raw,
+                    mode: ImportMode::Copy,
+                })
+                .await
+                .unwrap();
+            let g1 = legacy_store
+                .blobs()
+                .add_path_with_opts(AddPathOptions {
+                    path: fs::canonicalize(&grant1_path).unwrap(),
+                    format: BlobFormat::Raw,
+                    mode: ImportMode::Copy,
+                })
+                .await
+                .unwrap();
+            let g2 = legacy_store
+                .blobs()
+                .add_path_with_opts(AddPathOptions {
+                    path: fs::canonicalize(&grant2_path).unwrap(),
+                    format: BlobFormat::Raw,
+                    mode: ImportMode::Copy,
+                })
+                .await
+                .unwrap();
+            legacy_store.shutdown().await.unwrap();
+            (o.hash, g1.hash, g2.hash)
+        };
+
+        // Pre-seed DB with peer-a granted ONLY `grant1_hash` (no `attachments` row).
+        {
+            let db = Database::open(&cfg.db_path()).await.unwrap();
+            db.upsert_paired_peer("peer-a", "Phone A", "android", &[])
+                .await
+                .unwrap();
+            db.grant_update_blob("peer-a", &grant1_hash.to_string())
+                .await
+                .unwrap();
+            db.close().await;
+        }
+
+        let orphan_data = cfg.blob_store_dir().join("data").join(format!("{orphan_hash}.data"));
+        let grant1_data = cfg.blob_store_dir().join("data").join(format!("{grant1_hash}.data"));
+        let grant2_data = cfg.blob_store_dir().join("data").join(format!("{grant2_hash}.data"));
+        assert!(orphan_data.exists() && grant1_data.exists() && grant2_data.exists());
+
+        // 2. Starting InboxService must clear legacy tags and reclaim orphan + ungranted grant2
+        //    while protecting grant1 (referenced only by update_grant:peer-a:<grant1>).
+        let svc = InboxService::start_with_file_key(cfg.clone(), &key_path)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if !orphan_data.exists() && !grant2_data.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(!orphan_data.exists(), "legacy tagged orphan must be reclaimed on startup GC");
+        assert!(!grant2_data.exists(), "unreferenced grant2 blob must be reclaimed on startup GC");
+        assert!(grant1_data.exists(), "update_grant blob must survive startup GC");
+
+        // 3. Re-add grant2 and supersede peer-a's grant: grant1 must now be reclaimed while grant2 survives.
+        let g2_tag = svc
+            .inner
+            .store
+            .blobs()
+            .add_path_with_opts(AddPathOptions {
+                path: fs::canonicalize(&grant2_path).unwrap(),
+                format: BlobFormat::Raw,
+                mode: ImportMode::Copy,
+            })
+            .temp_tag()
+            .await
+            .unwrap();
+        svc.inner
+            .db
+            .grant_update_blob("peer-a", &grant2_hash.to_string())
+            .await
+            .unwrap();
+        svc.park_committed_temp_tag(g2_tag);
+        svc.inner.gc_dirty.store(true, Ordering::SeqCst);
+
+        let deadline2 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline2 {
+            if !grant1_data.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(!grant1_data.exists(), "superseded grant1 blob must be reclaimed by GC");
+        assert!(grant2_data.exists(), "new grant2 blob must survive GC");
+
+        svc.shutdown().await.unwrap();
     }
 }

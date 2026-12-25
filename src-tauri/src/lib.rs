@@ -383,9 +383,9 @@ async fn search_messages_tab(
 #[tauri::command]
 async fn delete_message(state: State<'_, AppState>, message_id: String) -> Result<(), String> {
     let svc = require_service(&state).await?;
-    svc.db()
-        .delete_message(&message_id)
+    svc.delete_message(&message_id)
         .await
+        .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
@@ -1194,7 +1194,10 @@ async fn install_pending_update(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tracing_subscriber::fmt().with_env_filter("info").try_init().ok();
+    tracing_subscriber::fmt()
+        .with_env_filter("info,iroh_blobs::store::gc=warn")
+        .try_init()
+        .ok();
 
     let no_tray = has_cli_flag("--no-tray");
     let start_hidden = has_cli_flag("--hidden");

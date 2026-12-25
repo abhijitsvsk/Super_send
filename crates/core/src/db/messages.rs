@@ -656,6 +656,47 @@ impl Database {
             .collect())
     }
 
+    /// Returns every BLAKE3 hash still referenced by SQLite (`attachments` + persisted
+    /// `update_grant:*` settings) so `iroh-blobs` GC only deletes truly orphaned data.
+    pub async fn list_referenced_blob_hashes(&self) -> Result<Vec<String>> {
+        let mut hashes = std::collections::BTreeSet::new();
+        let att_rows: Vec<(String,)> =
+            sqlx::query_as("SELECT DISTINCT blake3_hash FROM attachments")
+                .fetch_all(self.pool())
+                .await?;
+        for (h,) in att_rows {
+            if !h.is_empty() {
+                hashes.insert(h);
+            }
+        }
+        let grant_rows: Vec<(String,)> =
+            sqlx::query_as("SELECT key FROM settings WHERE key LIKE 'update_grant:%'")
+                .fetch_all(self.pool())
+                .await?;
+        for (k,) in grant_rows {
+            if let Some(h) = k.rsplit(':').next() {
+                if !h.is_empty() {
+                    hashes.insert(h.to_string());
+                }
+            }
+        }
+        Ok(hashes.into_iter().collect())
+    }
+
+    pub async fn list_message_attachment_hashes(&self, message_id: &str) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT DISTINCT blake3_hash FROM attachments WHERE message_id = ?",
+        )
+        .bind(message_id)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(h,)| h)
+            .filter(|h| !h.is_empty())
+            .collect())
+    }
+
     pub async fn delete_message(&self, message_id: &str) -> Result<()> {
         let mut tx = self.pool().begin().await?;
         sqlx::query("DELETE FROM inbox_fts WHERE message_id = ?")

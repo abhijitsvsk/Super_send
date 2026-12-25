@@ -73,10 +73,27 @@ impl Database {
     }
 
     /// Persists an authorized OTA APK blob grant for a trusted peer so pulls survive
-    /// sender restarts and >24h delays.
+    /// sender restarts and >24h delays. Supersedes any older grant for the same peer so
+    /// replaced APK blobs become eligible for garbage collection.
     pub async fn grant_update_blob(&self, peer_id: &str, blake3_hash: &str) -> Result<()> {
-        let key = format!("update_grant:{peer_id}:{blake3_hash}");
-        self.set_setting(&key, "1").await
+        let prefix = format!("update_grant:{peer_id}:");
+        let key = format!("{prefix}{blake3_hash}");
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM settings WHERE substr(key, 1, length(?)) = ? AND key != ?")
+            .bind(&prefix)
+            .bind(&prefix)
+            .bind(&key)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?, '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1'",
+        )
+        .bind(&key)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Returns `true` if `peer_id` is still trusted and has a persisted update grant for `blake3_hash`.
@@ -185,22 +202,43 @@ mod tests {
         assert_eq!(att_count, 0);
         assert_eq!(db.search_messages("youtu", 10).await.unwrap().len(), 0);
 
-        // Persisted update grants require peer trust.
+        // Persisted update grants require peer trust and supersede older grants per peer only.
         assert!(!db
             .is_update_blob_authorized_for_peer("peer-u", "hash-u")
             .await
             .unwrap());
-        db.upsert_paired_peer("peer-u", "Phone", "android", &[])
+        db.upsert_paired_peer("peer-u", "Phone A", "android", &[])
+            .await
+            .unwrap();
+        db.upsert_paired_peer("peer-v", "Phone B", "android", &[])
             .await
             .unwrap();
         db.grant_update_blob("peer-u", "hash-u").await.unwrap();
+        db.grant_update_blob("peer-v", "hash-u").await.unwrap();
         assert!(db
             .is_update_blob_authorized_for_peer("peer-u", "hash-u")
             .await
             .unwrap());
-        db.unpair_peer("peer-u").await.unwrap();
+        assert!(db
+            .is_update_blob_authorized_for_peer("peer-v", "hash-u")
+            .await
+            .unwrap());
+        db.grant_update_blob("peer-u", "hash-u2").await.unwrap();
+        assert!(db
+            .is_update_blob_authorized_for_peer("peer-u", "hash-u2")
+            .await
+            .unwrap());
         assert!(!db
             .is_update_blob_authorized_for_peer("peer-u", "hash-u")
+            .await
+            .unwrap());
+        assert!(db
+            .is_update_blob_authorized_for_peer("peer-v", "hash-u")
+            .await
+            .unwrap());
+        db.unpair_peer("peer-u").await.unwrap();
+        assert!(!db
+            .is_update_blob_authorized_for_peer("peer-u", "hash-u2")
             .await
             .unwrap());
     }
