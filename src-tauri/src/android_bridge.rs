@@ -65,6 +65,12 @@ struct InstallApkRequest<'a> {
     expected_cert_sha256: Option<&'a str>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StageUriRequest<'a> {
+    uri: &'a str,
+}
+
 #[derive(Deserialize)]
 struct OkResponse {
     #[allow(dead_code)]
@@ -145,6 +151,13 @@ impl<R: Runtime> AndroidBridge<R> {
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub async fn stage_content_uri(&self, uri: &str) -> Result<SharedItem, String> {
+        self.0
+            .run_mobile_plugin_async("stageContentUri", StageUriRequest { uri })
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub async fn install_apk(

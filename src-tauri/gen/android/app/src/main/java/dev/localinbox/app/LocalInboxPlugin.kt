@@ -50,6 +50,11 @@ class TransferStateArgs {
 }
 
 @InvokeArg
+class StageUriArgs {
+  var uri: String? = null
+}
+
+@InvokeArg
 class InstallApkArgs {
   var path: String? = null
   var expectedVersionCode: Long = 0L
@@ -262,6 +267,36 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.resolve(ret)
     } catch (t: Throwable) {
       invoke.reject("Android Keystore identity key error: ${t.message ?: t.javaClass.simpleName}")
+    }
+  }
+
+  @Command
+  fun stageContentUri(invoke: Invoke) {
+    val args = try {
+      invoke.parseArgs(StageUriArgs::class.java)
+    } catch (t: Throwable) {
+      invoke.reject("Invalid URI args: ${t.message ?: t.javaClass.simpleName}")
+      return
+    }
+    val rawUri = args.uri?.trim().orEmpty()
+    if (rawUri.isEmpty()) {
+      invoke.reject("URI is empty")
+      return
+    }
+    val appCtx = activity.applicationContext
+    stagingExecutor.execute {
+      try {
+        val uri = Uri.parse(rawUri)
+        val mimeFallback = appCtx.contentResolver.getType(uri) ?: "application/octet-stream"
+        val staged = copyUriToStaging(appCtx, uri, mimeFallback)
+        if (staged != null) {
+          invoke.resolve(staged)
+        } else {
+          invoke.reject("Failed to copy selected file from content URI")
+        }
+      } catch (t: Throwable) {
+        invoke.reject("Failed to stage file: ${t.message ?: t.javaClass.simpleName}")
+      }
     }
   }
 

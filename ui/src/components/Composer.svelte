@@ -1,0 +1,320 @@
+<script lang="ts">
+  import Icon from "./Icon.svelte";
+  import { store } from "../lib/store.svelte";
+  import { api } from "../lib/api";
+
+  let text = $state("");
+  let sending = $state(false);
+  let textarea = $state<HTMLTextAreaElement | null>(null);
+
+  function autoSize() {
+    if (!textarea) return;
+    textarea.style.height = "auto";
+    textarea.style.height = `${Math.min(textarea.scrollHeight, 140)}px`;
+  }
+
+  async function submit() {
+    const body = text.trim();
+    if (!body || sending) return;
+    sending = true;
+    const ok = await store.sendText(body);
+    sending = false;
+    if (ok) {
+      text = "";
+      if (textarea) textarea.style.height = "auto";
+    }
+  }
+
+  function onKeyDown(e: KeyboardEvent) {
+    if (store.isAndroid) return;
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void submit();
+    }
+  }
+
+  async function attachFiles() {
+    try {
+      const paths = await api.pickFiles(true);
+      if (paths.length === 0) return;
+      const caption = text.trim();
+      text = "";
+      if (textarea) textarea.style.height = "auto";
+      await store.sendFilePaths(paths, caption);
+    } catch (e) {
+      store.toast(`File picker error: ${String(e)}`, "error");
+    }
+  }
+</script>
+
+<div class="composer-wrap">
+  {#if store.pendingShares.length > 0}
+    <div class="share-tray anim-bubble">
+      <div class="share-head">
+        <strong>Shared from another app ({store.pendingShares.length})</strong>
+        <button type="button" class="link-btn" onclick={() => store.sendAllShares()}>
+          Send all to {store.activeTitle}
+        </button>
+      </div>
+      <div class="share-items">
+        {#each store.pendingShares as item, idx (`${item.path ?? item.text ?? ""}-${idx}`)}
+          <div class="share-chip">
+            <Icon name={item.kind === "file" ? "file" : "link"} size={13} />
+            <span class="share-label">
+              {item.kind === "file" ? (item.fileName ?? "File") : (item.text ?? "Text")}
+            </span>
+            <button type="button" class="chip-send" onclick={() => store.sendSharedItem(idx)}>
+              Send
+            </button>
+            <button
+              type="button"
+              class="chip-x"
+              onclick={() => store.dismissShare(idx)}
+              aria-label="Dismiss shared item"
+            >
+              <Icon name="close" size={12} />
+            </button>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
+
+  {#if store.replyTo}
+    <div class="reply-bar anim-bubble">
+      <div class="reply-copy">
+        <span class="reply-title">Replying to</span>
+        <span class="reply-snippet">
+          {store.replyTo.body || store.replyTo.attachments[0]?.file_name || "Attachment"}
+        </span>
+      </div>
+      <button
+        type="button"
+        class="icon-btn"
+        onclick={() => (store.replyTo = null)}
+        aria-label="Cancel reply"
+      >
+        <Icon name="close" size={15} />
+      </button>
+    </div>
+  {/if}
+
+  <form
+    class="composer"
+    onsubmit={(e) => {
+      e.preventDefault();
+      void submit();
+    }}
+  >
+    <button
+      type="button"
+      class="icon-btn attach"
+      onclick={attachFiles}
+      title="Attach files"
+      aria-label="Attach files"
+    >
+      <Icon name="paperclip" size={19} />
+    </button>
+
+    <textarea
+      bind:this={textarea}
+      bind:value={text}
+      oninput={autoSize}
+      onkeydown={onKeyDown}
+      rows="1"
+      placeholder={`Message ${store.activeTitle} or drop files…`}
+      aria-label="Message input"
+    ></textarea>
+
+    <button
+      type="submit"
+      class="send-btn"
+      disabled={sending || !text.trim()}
+      aria-label="Send message"
+      title="Send"
+    >
+      <Icon name="send" size={17} strokeWidth={2.1} />
+    </button>
+  </form>
+</div>
+
+<style>
+  .composer-wrap {
+    background: var(--bg-surface);
+    border-top: 1px solid var(--border);
+    padding: 8px 12px max(10px, env(safe-area-inset-bottom));
+    flex-shrink: 0;
+  }
+
+  .share-tray {
+    max-width: 820px;
+    margin: 0 auto 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+  }
+
+  .share-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    margin-bottom: 6px;
+  }
+
+  .link-btn {
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font-weight: 700;
+    font-size: 12px;
+    padding: 0;
+  }
+
+  .share-items {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .share-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px 4px 9px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    max-width: 100%;
+    font-size: 12px;
+  }
+
+  .share-label {
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .chip-send {
+    border: none;
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+  }
+
+  .chip-x {
+    border: none;
+    background: transparent;
+    color: var(--ink-muted);
+    display: grid;
+    place-items: center;
+    padding: 2px;
+  }
+
+  .reply-bar {
+    max-width: 820px;
+    margin: 0 auto 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border-left: 3px solid var(--accent);
+    background: var(--bg-canvas);
+    border-radius: 6px;
+  }
+
+  .reply-copy {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .reply-title {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--accent);
+  }
+
+  .reply-snippet {
+    font-size: 12.5px;
+    color: var(--ink-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .composer {
+    max-width: 820px;
+    margin: 0 auto;
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 16px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-strong);
+    transition: border-color var(--t-fast) ease;
+  }
+  .composer:focus-within {
+    border-color: var(--accent);
+  }
+
+  textarea {
+    flex: 1;
+    border: none;
+    background: transparent;
+    resize: none;
+    outline: none;
+    padding: 7px 4px;
+    max-height: 140px;
+    font-size: 14px;
+    line-height: 1.45;
+    color: var(--ink);
+  }
+  textarea::placeholder {
+    color: var(--ink-muted);
+  }
+
+  .icon-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    border: none;
+    background: transparent;
+    color: var(--ink-secondary);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    transition: background var(--t-fast) ease, color var(--t-fast) ease;
+  }
+  .icon-btn:hover {
+    background: var(--bg-hover);
+    color: var(--ink);
+  }
+
+  .send-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 11px;
+    border: none;
+    background: var(--accent);
+    color: var(--accent-ink);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    transition: background var(--t-fast) ease, opacity var(--t-fast) ease;
+  }
+  .send-btn:hover:not(:disabled) {
+    background: var(--accent-strong);
+  }
+  .send-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+</style>

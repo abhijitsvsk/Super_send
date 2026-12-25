@@ -1,0 +1,112 @@
+/* transitions-dev inspired motion tokens & states */
+
+@keyframes ss-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ss-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ss-drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ss-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ss-bubble-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ss-shake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  20%,
+  60% {
+    transform: translateX(-6px);
+  }
+  40%,
+  80% {
+    transform: translateX(6px);
+  }
+}
+
+@keyframes ss-pulse {
+  0%,
+  100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.anim-modal-backdrop {
+  animation: ss-fade-in var(--t-fast) var(--ease-out-quart) both;
+}
+.anim-modal-card {
+  animation: ss-modal-in var(--t-mid) var(--ease-spring) both;
+}
+.anim-drawer {
+  animation: ss-drawer-in var(--t-mid) var(--ease-spring) both;
+}
+.anim-toast {
+  animation: ss-toast-in var(--t-mid) var(--ease-spring) both;
+}
+.anim-bubble {
+  animation: ss-bubble-in 170ms var(--ease-out-quart) both;
+}
+.anim-shake {
+  animation: ss-shake 340ms ease-in-out both;
+}
+.anim-pulse {
+  animation: ss-pulse 1.5s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

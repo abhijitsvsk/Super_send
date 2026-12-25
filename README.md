@@ -1,38 +1,52 @@
 # Super Send
 
-Fast, local-only, encrypted personal inbox for Android, Windows, and Fedora Linux.
+A fast, **local-only**, encrypted personal inbox and large-file transfer app for **Android**, **Windows**, and **Fedora Linux**.
 
-- **Zero cloud, zero accounts, zero mobile data** (strict `RelayMode::Disabled`).
-- **Phone hotspot first-class support** (direct default-gateway probing + manual IP + one-time pairing ticket with 6-digit SAS code).
-- **One-time permanent pairing** tied to each device's Ed25519 `NodeId` (each dual-boot OS gets its own `NodeId` and SQLite DB).
-- **Persistent local history** in SQLite (`WAL` + `FTS5` instant search).
-- **Fast resumable transfers** over QUIC (`BBR3` on both desktop and Android) + `iroh-blobs` (BLAKE3 verified streaming, chunk-range resume, `TryReference` zero-copy export).
-- **Android phone extras**: Share-Sheet (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`), `connectedDevice` foreground keep-alive service (`WifiLock` + partial `WakeLock` held only while transferring), Android Keystore-wrapped identity key, and `allowBackup="false"`.
+No cloud servers. No relays. No mobile data needed. Everything travels directly between your paired devices over local Wi-Fi or your phone's hotspot.
 
-## Repository Layout
+## Features
 
-1. `crates/core` — Shared pure-Rust engine (DB, offline `iroh` endpoint, pairing, sync protocol, resumable transfers).
-2. `crates/bench-cli` — Headless CLI for loopback / LAN / hotspot testing and speed benchmarking.
-3. `src-tauri` — Thin Tauri 2 desktop (Windows/Linux) + Android shell.
-4. `ui-test` — Minimal barebones HTML test UI (polished WhatsApp-style UI deferred until core + real-device hotspot testing are finished).
+- **Left-side collapsible chat list** (inspired by WhatsApp's desktop layout) where every conversation is a direct 1-on-1 chat between paired devices — no fake "Saved Notes" room.
+- **Obsidian & Monochrome dark theme** (default dark mode, with Light / Dark toggle in Settings — matched to the custom speedster silhouette logo).
+- **Organized personal inbox:** sliding `All | Links | Files | Media` filter tabs plus instant SQLite FTS5 search.
+- **Fast direct transfers:** QUIC (`BBR3`), `RelayMode::Disabled`, BLAKE3 integrity verification, drag-and-drop on desktop, Android Share-Sheet integration, and live Mbps progress bars.
+- **One-time permanent pairing:** Ed25519 keys (Android Keystore + OS keyring on desktop), offline SVG QR codes, Android camera QR scan, and 6-digit SAS verification.
+- **Local-only Android OTA updates:** Push signed APKs directly from your paired laptop to your phone over Wi-Fi (`PackageInstaller` Session API with cert verification).
 
-## Build & Test
+## Build & Run
 
+### Prerequisites
+- Rust (stable) + Cargo
+- Node.js 22+ and `pnpm`
+- For Android: Android SDK/NDK (`28.2.13676358`) and `aarch64-linux-android` / `x86_64-linux-android` Rust targets
+
+### Frontend (`ui/`)
 ```powershell
-# Run core tests
-cargo test --workspace
-
-# Run headless 100 MiB encrypted loopback benchmark
-cargo run --release -p bench-cli -- loopback --size-mb 100 --runs 3 --mode bbr3
-
-# Build Windows app (embeds ui-test with Tauri custom-protocol)
-cd src-tauri
-npx --yes @tauri-apps/cli@2 build --no-bundle
-
-# Build stripped Android ARM64 release APK
-npx --yes @tauri-apps/cli@2 android build --apk --target aarch64 --ci
+pnpm --dir ui install --frozen-lockfile
+pnpm --dir ui check
+pnpm --dir ui build
 ```
 
-*Note: internal crate/package identifiers (`local-inbox-core`, `dev.localinbox.app`) and the pairing URI prefix (`localinbox://pair/...`) are kept unchanged for compatibility during active development.*
+### Tests
+```powershell
+cargo test --workspace
+```
 
-Licensed under Apache-2.0.
+### Windows Release
+```powershell
+cd src-tauri
+npx @tauri-apps/cli@2 build --no-bundle --ci
+```
+
+### Signed Android ARM64 APK
+Requires `src-tauri/gen/android/keystore.properties` pointing to your release keystore (never committed):
+```powershell
+.\scripts\release-android.ps1
+```
+
+### Fedora Linux (`.rpm` / `.AppImage`)
+CI builds both `.rpm` and `.AppImage` automatically in GitHub Actions (`.github/workflows/android-e2e.yml`).
+
+## License
+
+Apache-2.0

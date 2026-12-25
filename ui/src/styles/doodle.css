@@ -1,0 +1,274 @@
+/* Fast 60 FPS CSS Pencil-Doodle Overrides (zero JS runtime / zero SVG filter lag) */
+
+/* Sketchbook dot-grid + subtle hand-ruled grain on background panes */
+.sidebar {
+  border-right: 2px dashed var(--border) !important;
+  background-image: radial-gradient(var(--bg-dot) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+@media (max-width: 759px) {
+  .sidebar {
+    border-right: none !important;
+  }
+  .file-card {
+    flex-wrap: wrap;
+  }
+}
+
+.sidebar-header,
+.chat-header {
+  border-bottom: 2px dashed var(--border-soft) !important;
+}
+
+.tabs-bar {
+  border-bottom: 2px solid var(--border-soft) !important;
+}
+
+.composer-wrap {
+  border-top: 2px dashed var(--border-soft) !important;
+}
+
+/* Hand-sketched uneven corners + hard pencil offset shadows */
+.brand-mark,
+.splash-mark {
+  border: 2px solid var(--border-strong) !important;
+  border-radius: 13px 19px 14px 18px / 17px 12px 19px 14px !important;
+  box-shadow: var(--shadow-md) !important;
+  transform: rotate(-2deg);
+}
+
+.chat-row {
+  border: 2px solid transparent !important;
+  border-radius: var(--radius-md) !important;
+  transition: transform var(--t-fast) ease, background var(--t-fast) ease, border-color var(--t-fast) ease, box-shadow var(--t-fast) ease !important;
+}
+.chat-row:hover {
+  border-color: var(--border-soft) !important;
+  transform: rotate(-0.35deg);
+}
+.chat-row.active {
+  border: 2px solid var(--border-strong) !important;
+  box-shadow: var(--shadow-sm) !important;
+  transform: rotate(-0.4deg);
+}
+
+.avatar {
+  border: 2px solid var(--border-strong) !important;
+  border-radius: 48% 52% 46% 54% / 53% 47% 52% 48% !important;
+  box-shadow: 1.5px 1.5px 0 var(--shadow-color);
+  font-family: var(--font-display);
+}
+
+.presence-dot,
+.dot {
+  border: 2px solid var(--bg-surface) !important;
+}
+
+/* Hand-drawn buttons with physical sketch press-in feedback */
+.primary-pair-btn,
+.pair-cta,
+.send-btn,
+.btn-primary,
+.btn-secondary,
+.footer-btn,
+.mini-pair-btn,
+.chip-btn,
+.danger-btn,
+.ghost-btn,
+.chip-send {
+  border: 2px solid var(--border-strong) !important;
+  border-radius: var(--radius-pill) !important;
+  box-shadow: var(--shadow-sm) !important;
+  font-family: var(--font-display) !important;
+  letter-spacing: 0.01em;
+  transition: transform 110ms ease, box-shadow 110ms ease, background var(--t-fast) ease !important;
+}
+
+.primary-pair-btn:hover:not(:disabled),
+.pair-cta:hover:not(:disabled),
+.send-btn:hover:not(:disabled),
+.btn-primary:hover:not(:disabled),
+.btn-secondary:hover:not(:disabled),
+.footer-btn:hover:not(:disabled),
+.mini-pair-btn:hover:not(:disabled),
+.chip-btn:hover:not(:disabled) {
+  transform: translate(-1px, -1px) rotate(-0.5deg);
+  box-shadow: var(--shadow-md) !important;
+}
+
+.primary-pair-btn:active:not(:disabled),
+.pair-cta:active:not(:disabled),
+.send-btn:active:not(:disabled),
+.btn-primary:active:not(:disabled),
+.btn-secondary:active:not(:disabled),
+.footer-btn:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 var(--shadow-color) !important;
+}
+
+.icon-btn,
+.rail-action {
+  border: 1.5px solid transparent !important;
+  border-radius: var(--radius-xs) !important;
+}
+.icon-btn:hover,
+.rail-action:hover,
+.icon-btn.active {
+  border-color: var(--border) !important;
+  box-shadow: 1.5px 1.5px 0 var(--shadow-color);
+}
+
+/* Sketched bubbles & cards */
+.bubble {
+  border-width: 2px !important;
+  border-style: solid !important;
+  border-radius: 14px 21px 16px 19px / 19px 13px 21px 15px !important;
+  box-shadow: var(--shadow-sm) !important;
+}
+.bubble.mine {
+  border-radius: 20px 14px 19px 16px / 14px 20px 14px 21px !important;
+  box-shadow: var(--shadow-md) !important;
+}
+
+.text-body {
+  font-size: 16.5px !important;
+  line-height: 1.38 !important;
+}
+
+.date-sep span {
+  border: 2px solid var(--border) !important;
+  border-radius: var(--radius-pill) !important;
+  font-family: var(--font-display);
+  font-size: 12px !important;
+  transform: rotate(-1.2deg);
+  box-shadow: var(--shadow-sm);
+}
+
+.file-card,
+.url-card,
+.reply-ref,
+.reply-bar,
+.share-tray,
+.peer-card,
+.kv,
+.sas-card,
+.empty-peers {
+  border: 2px solid var(--border) !important;
+  border-radius: var(--radius-sm) !important;
+  box-shadow: var(--shadow-sm);
+}
+
+.empty-peers {
+  border-style: dashed !important;
+  box-shadow: none;
+}
+
+.file-badge {
+  border: 2px solid var(--border-strong) !important;
+  border-radius: var(--radius-xs) !important;
+  transform: rotate(-2.5deg);
+}
+
+.progress-track {
+  height: 8px !important;
+  border: 1.5px solid var(--border-strong);
+  border-radius: var(--radius-pill) !important;
+  background: var(--bg-canvas) !important;
+}
+.progress-fill {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--accent),
+    var(--accent) 5px,
+    var(--bg-elevated) 5px,
+    var(--bg-elevated) 8px
+  ) !important;
+}
+
+/* Sketched tabs, inputs, modal & drawer */
+.tabs-track {
+  border: 2px solid var(--border-strong) !important;
+  border-radius: var(--radius-pill) !important;
+  box-shadow: var(--shadow-sm);
+}
+.tabs-pill {
+  border: 2px solid var(--border-strong) !important;
+  border-radius: var(--radius-pill) !important;
+}
+
+.tab-btn {
+  font-family: var(--font-display) !important;
+  font-size: 14px !important;
+}
+
+.composer,
+.modal input,
+.modal textarea,
+.drawer input,
+.drawer select {
+  border: 2px solid var(--border-strong) !important;
+  border-radius: var(--radius-sm) !important;
+  box-shadow: var(--shadow-sm);
+}
+
+.composer {
+  border-radius: var(--radius-md) !important;
+}
+
+.modal,
+.drop-card {
+  border: 2.5px solid var(--border-strong) !important;
+  border-radius: var(--radius-lg) !important;
+  box-shadow: var(--shadow-lg) !important;
+}
+
+.drawer {
+  border-left: 2.5px solid var(--border-strong) !important;
+  box-shadow: -5px 0 0 var(--shadow-color) !important;
+}
+
+.qr-box {
+  border: 2.5px solid #17171a !important;
+  border-radius: var(--radius-md) !important;
+  box-shadow: 4px 4px 0 rgba(255, 255, 255, 0.22);
+  transform: rotate(-0.6deg);
+}
+[data-theme="light"] .qr-box {
+  box-shadow: 4px 4px 0 #17171a;
+}
+
+.update-banner {
+  position: relative;
+  z-index: 3;
+  background: var(--bg-elevated) !important;
+  border-bottom: 2px solid var(--border-strong) !important;
+}
+
+.quick-actions {
+  border: 2px solid var(--border-strong) !important;
+  border-radius: var(--radius-pill) !important;
+  box-shadow: var(--shadow-sm) !important;
+}
+
+.toast {
+  border: 2px solid var(--border-strong) !important;
+  border-radius: var(--radius-pill) !important;
+  box-shadow: var(--shadow-md) !important;
+  font-family: var(--font-display);
+  transform: rotate(-0.6deg);
+}
+
+.theme-toggle {
+  border: 2px solid var(--border-strong) !important;
+  border-radius: var(--radius-pill) !important;
+}
+.theme-toggle button.active {
+  border: 2px solid var(--border-strong) !important;
+  border-radius: var(--radius-pill) !important;
+}
+
+/* Sketched timeline paper dot grid */
+.timeline {
+  background-size: 22px 22px !important;
+}

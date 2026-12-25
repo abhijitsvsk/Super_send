@@ -57,6 +57,7 @@ pub struct InboxService {
 
 struct Inner {
     config: CoreConfig,
+    display_name: Arc<std::sync::RwLock<String>>,
     db: Database,
     endpoint: Endpoint,
     _router: Router,
@@ -92,6 +93,13 @@ impl InboxService {
         fs::create_dir_all(&config.download_dir)?;
 
         let db = Database::open(&config.db_path()).await?;
+        let persisted_name = db
+            .get_setting("display_name")
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let initial_name = persisted_name.unwrap_or_else(|| config.display_name.clone());
         let store = FsStore::load(config.blob_store_dir())
             .await
             .map_err(|e| InboxError::Transfer(format!("failed to load FsStore: {e}")))?;
@@ -123,8 +131,11 @@ impl InboxService {
         let active_transfer_count = Arc::new(AtomicUsize::new(0));
         let active_pairing_nonces = Arc::new(Mutex::new(HashMap::new()));
 
+        let display_name = Arc::new(std::sync::RwLock::new(initial_name));
+
         let sync_handler = SyncProtocolHandler {
             config: config.clone(),
+            display_name: display_name.clone(),
             db: db.clone(),
             endpoint: endpoint.clone(),
             store: store.clone(),
@@ -151,6 +162,7 @@ impl InboxService {
         let svc = Self {
             inner: Arc::new(Inner {
                 config,
+                display_name,
                 db,
                 endpoint,
                 _router: router,
@@ -244,6 +256,43 @@ impl InboxService {
         &self.inner.config
     }
 
+    pub fn display_name(&self) -> String {
+        self.inner
+            .display_name
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub async fn set_display_name(&self, name: &str) -> Result<String> {
+        let cleaned = name.trim();
+        if cleaned.is_empty() {
+            return Err(InboxError::Pairing("device name cannot be empty".into()));
+        }
+        let limited: String = cleaned.chars().take(64).collect();
+        self.inner.db.set_setting("display_name", &limited).await?;
+        *self
+            .inner
+            .display_name
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = limited.clone();
+        Ok(limited)
+    }
+
+    /// Lightweight reachability check: succeeds when peer answers a quick sync handshake.
+    pub async fn is_peer_online(&self, peer_id: &str) -> bool {
+        if peer_id == "self" {
+            return true;
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_millis(1600),
+            self.sync_with_peer(peer_id),
+        )
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false)
+    }
+
     /// Returns current direct local/hotspot socket addresses for QR pairing.
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         let addrs: Vec<SocketAddr> = self
@@ -282,7 +331,7 @@ impl InboxService {
     pub fn create_pairing_ticket(&self) -> Result<(PairingTicket, String)> {
         let ticket = PairingTicket::create(
             self.node_id(),
-            self.inner.config.display_name.clone(),
+            self.display_name(),
             self.inner.config.device_kind.as_str(),
             self.local_addrs(),
         );
@@ -325,7 +374,7 @@ impl InboxService {
         write_frame(
             &mut send,
             &SyncFrame::PairRequest {
-                device_name: self.inner.config.display_name.clone(),
+                device_name: self.display_name(),
                 device_kind: self.inner.config.device_kind.as_str().to_string(),
                 nonce_hex: ticket.nonce_hex.clone(),
                 direct_addrs: self.local_addrs(),
@@ -1033,6 +1082,7 @@ impl InboxService {
 #[derive(Clone)]
 struct SyncProtocolHandler {
     config: CoreConfig,
+    display_name: Arc<std::sync::RwLock<String>>,
     db: Database,
     endpoint: Endpoint,
     store: FsStore,
@@ -1117,10 +1167,15 @@ impl ProtocolHandler for SyncProtocolHandler {
                     display_name: device_name,
                 });
 
+                let my_display_name = self
+                    .display_name
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 write_frame(
                     &mut send,
                     &SyncFrame::PairResponse {
-                        device_name: self.config.display_name.clone(),
+                        device_name: my_display_name,
                         device_kind: self.config.device_kind.as_str().to_string(),
                         sas_code: sas,
                         accepted: true,

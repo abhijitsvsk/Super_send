@@ -1,0 +1,112 @@
+export type FilterTab = "all" | "links" | "files" | "media";
+export type ThemeMode = "dark" | "light";
+
+export interface DeviceInfo {
+  node_id: string;
+  display_name: string;
+  platform: "android" | "windows" | "linux" | "macos" | "other";
+  version: string;
+  gateways: string[];
+  local_addrs: string[];
+}
+
+export interface PeerRecord {
+  node_id: string;
+  display_name: string;
+  device_kind: string;
+  trusted: boolean;
+  last_addrs: string[];
+  last_sync_seq: number;
+  last_seen_at: number;
+  paired_at: number | null;
+}
+
+export interface AttachmentRecord {
+  id: string;
+  message_id: string;
+  blake3_hash: string;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+  local_path: string | null;
+  thumb_bytes: number[] | null;
+  created_at: number;
+}
+
+export interface MessageRecord {
+  id: string;
+  peer_id: string;
+  sender_id: string;
+  seq: number;
+  kind: "text" | "url" | "code" | "file" | "image" | "video" | "archive" | string;
+  body: string;
+  reply_to_id: string | null;
+  extracted_urls: string[];
+  created_at: number;
+  delivery_state: "queued" | "sending" | "delivered" | "failed" | string;
+  attachments: AttachmentRecord[];
+}
+
+export interface SharedItem {
+  kind: "text" | "file" | string;
+  text: string | null;
+  path: string | null;
+  fileName: string | null;
+  mimeType: string | null;
+}
+
+export interface AppVersionInfo {
+  versionName: string;
+  versionCode: number;
+  abi: string;
+  certSha256: string | null;
+  updatesDir: string | null;
+}
+
+export interface PendingUpdateOffer {
+  peer_id: string;
+  version_name: string;
+  version_code: number;
+  size_bytes: number;
+  blake3_hash: string;
+  abi: string;
+  file_name: string;
+}
+
+export interface TransferProgressState {
+  transfer_id: string;
+  attachment_id: string;
+  direction: string;
+  phase: string;
+  bytes_done: number;
+  total_bytes: number;
+  speed_bps: number;
+}
+
+export type InboxEvent =
+  | { event: "peer_paired"; node_id: string; display_name: string }
+  | { event: "peer_online"; node_id: string; display_name: string }
+  | { event: "message_received"; message_id: string; peer_id: string; kind: string }
+  | ({ event: "transfer_progress" } & TransferProgressState)
+  | {
+      event: "transfer_completed";
+      transfer_id: string;
+      attachment_id: string;
+      local_path: string;
+      bytes_total: number;
+      elapsed_ms: number;
+      avg_mbps: number;
+    }
+  | { event: "transfer_failed"; transfer_id: string; error: string }
+  | ({ event: "update_available" } & PendingUpdateOffer);
+
+export interface ToastItem {
+  id: number;
+  kind: "info" | "success" | "error";
+  text: string;
+}
+
+export interface PairResult {
+  peer: PeerRecord;
+  sas: string;
+}

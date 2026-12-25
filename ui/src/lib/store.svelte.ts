@@ -1,0 +1,500 @@
+import { api } from "./api";
+import type {
+  AppVersionInfo,
+  AttachmentRecord,
+  DeviceInfo,
+  FilterTab,
+  InboxEvent,
+  MessageRecord,
+  PeerRecord,
+  PendingUpdateOffer,
+  SharedItem,
+  ThemeMode,
+  ToastItem,
+  TransferProgressState,
+} from "./types";
+
+const THEME_KEY = "supersend.theme";
+const SIDEBAR_KEY = "supersend.sidebar_collapsed";
+
+function loadInitialTheme(): ThemeMode {
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // ignore storage failures
+  }
+  return "dark";
+}
+
+function loadInitialCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+class AppStore {
+  ready = $state(false);
+  startupError = $state<string | null>(null);
+
+  device = $state<DeviceInfo | null>(null);
+  appVersion = $state<AppVersionInfo | null>(null);
+
+  peers = $state<PeerRecord[]>([]);
+  onlineMap = $state<Record<string, boolean>>({});
+  activePeerId = $state<string | null>(null);
+  filterTab = $state<FilterTab>("all");
+  searchQuery = $state("");
+  searchOpen = $state(false);
+  messages = $state<MessageRecord[]>([]);
+  loadingMessages = $state(false);
+
+  pendingShares = $state<SharedItem[]>([]);
+  pendingUpdate = $state<PendingUpdateOffer | null>(null);
+  updateStatus = $state<string | null>(null);
+  updateInstalling = $state(false);
+  needsInstallPerm = $state(false);
+
+  transfers = $state<Record<string, TransferProgressState>>({});
+  replyTo = $state<MessageRecord | null>(null);
+
+  theme = $state<ThemeMode>(loadInitialTheme());
+  sidebarCollapsed = $state<boolean>(loadInitialCollapsed());
+  mobileChatOpen = $state(false);
+
+  pairingOpen = $state(false);
+  settingsOpen = $state(false);
+
+  toasts = $state<ToastItem[]>([]);
+  private nextToastId = 1;
+  private searchTimer: ReturnType<typeof setTimeout> | null = null;
+  private onlineTimer: ReturnType<typeof setInterval> | null = null;
+  private unlisteners: Array<() => void> = [];
+
+  get isAndroid(): boolean {
+    return this.device?.platform === "android";
+  }
+
+  get activePeer(): PeerRecord | null {
+    if (!this.activePeerId) return null;
+    return this.peers.find((p) => p.node_id === this.activePeerId) ?? null;
+  }
+
+  get activeTitle(): string {
+    return this.activePeer?.display_name ?? "No Device Selected";
+  }
+
+  applyTheme(mode: ThemeMode) {
+    this.theme = mode;
+    document.documentElement.setAttribute("data-theme", mode);
+    try {
+      localStorage.setItem(THEME_KEY, mode);
+    } catch {
+      // ignore
+    }
+  }
+
+  toggleTheme() {
+    this.applyTheme(this.theme === "dark" ? "light" : "dark");
+  }
+
+  toggleSidebar() {
+    this.sidebarCollapsed = !this.sidebarCollapsed;
+    try {
+      localStorage.setItem(SIDEBAR_KEY, this.sidebarCollapsed ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }
+
+  toast(text: string, kind: ToastItem["kind"] = "info", durationMs = 3200) {
+    const id = this.nextToastId++;
+    this.toasts = [...this.toasts.slice(-3), { id, kind, text }];
+    setTimeout(() => {
+      this.toasts = this.toasts.filter((t) => t.id !== id);
+    }, durationMs);
+  }
+
+  async init() {
+    this.applyTheme(this.theme);
+
+    const uReady = await api.onEngineReady(async () => {
+      await this.hydrateAfterReady();
+    });
+    const uErr = await api.onEngineError((msg) => {
+      this.startupError = msg;
+    });
+    const uEv = await api.onInboxEvent((ev) => {
+      void this.handleInboxEvent(ev);
+    });
+    this.unlisteners.push(uReady, uErr, uEv);
+
+    window.addEventListener("localinbox-share", () => {
+      void this.pullShares();
+    });
+    window.addEventListener("supersend-update-status", (e: Event) => {
+      const detail = (e as CustomEvent<{ status: string; message: string }>).detail;
+      if (!detail) return;
+      this.updateStatus = detail.message;
+      if (detail.status === "success" || detail.status === "error" || detail.status === "aborted") {
+        this.updateInstalling = false;
+      }
+      if (detail.status === "error") {
+        this.toast(detail.message, "error", 5000);
+      }
+    });
+    const recheckInstallPerm = () => {
+      if (!this.needsInstallPerm || !this.pendingUpdate) return;
+      void api
+        .canInstallUpdates()
+        .then((allowed) => {
+          if (allowed) {
+            this.needsInstallPerm = false;
+            this.updateStatus = "Permission granted — tap Install Update.";
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", recheckInstallPerm);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") recheckInstallPerm();
+    });
+
+    try {
+      const isReady = await api.engineReady();
+      if (isReady) {
+        await this.hydrateAfterReady();
+      }
+    } catch (e) {
+      this.startupError = String(e);
+    }
+  }
+
+  destroy() {
+    for (const u of this.unlisteners) u();
+    this.unlisteners = [];
+    if (this.onlineTimer) clearInterval(this.onlineTimer);
+    if (this.searchTimer) clearTimeout(this.searchTimer);
+  }
+
+  private async hydrateAfterReady() {
+    if (this.ready) return;
+    try {
+      const [info, peers, ver, updateOffer] = await Promise.all([
+        api.deviceInfo(),
+        api.listPeers(),
+        api.getAppVersion().catch(() => null),
+        api.listPendingUpdate().catch(() => null),
+      ]);
+      this.device = info;
+      this.peers = peers;
+      this.appVersion = ver;
+      if (updateOffer) this.pendingUpdate = updateOffer;
+      if (!this.activePeerId && peers.length > 0) {
+        this.activePeerId = peers[0].node_id;
+      }
+      this.ready = true;
+      await this.loadMessages();
+      await this.pullShares();
+      void this.refreshPeerStatuses();
+
+      if (this.onlineTimer) clearInterval(this.onlineTimer);
+      this.onlineTimer = setInterval(() => {
+        void this.refreshPeerStatuses();
+      }, 20000);
+    } catch (e) {
+      this.startupError = String(e);
+    }
+  }
+
+  async refreshDeviceInfo() {
+    try {
+      this.device = await api.deviceInfo();
+    } catch {
+      // ignore
+    }
+  }
+
+  async refreshPeers() {
+    try {
+      this.peers = await api.listPeers();
+      if (!this.activePeerId && this.peers.length > 0) {
+        this.activePeerId = this.peers[0].node_id;
+        await this.loadMessages();
+      } else if (
+        this.activePeerId &&
+        !this.peers.some((p) => p.node_id === this.activePeerId)
+      ) {
+        this.activePeerId = this.peers[0]?.node_id ?? null;
+        await this.loadMessages();
+      }
+      void this.refreshPeerStatuses();
+    } catch (e) {
+      this.toast(`Could not load devices: ${String(e)}`, "error");
+    }
+  }
+
+  async refreshPeerStatuses() {
+    const list = [...this.peers];
+    await Promise.all(
+      list.map(async (p) => {
+        try {
+          const online = await api.isPeerOnline(p.node_id);
+          this.onlineMap = { ...this.onlineMap, [p.node_id]: online };
+        } catch {
+          this.onlineMap = { ...this.onlineMap, [p.node_id]: false };
+        }
+      }),
+    );
+  }
+
+  async selectPeer(peerId: string | null) {
+    this.activePeerId = peerId;
+    this.mobileChatOpen = Boolean(peerId);
+    this.replyTo = null;
+    await this.loadMessages();
+    if (peerId) {
+      void api.syncPeer(peerId).catch(() => {});
+    }
+  }
+
+  async setTab(tab: FilterTab) {
+    if (this.filterTab === tab) return;
+    this.filterTab = tab;
+    await this.loadMessages();
+  }
+
+  setSearch(query: string) {
+    this.searchQuery = query;
+    if (this.searchTimer) clearTimeout(this.searchTimer);
+    this.searchTimer = setTimeout(() => {
+      void this.loadMessages();
+    }, 120);
+  }
+
+  async loadMessages() {
+    if (!this.ready) return;
+    if (!this.activePeerId) {
+      this.messages = [];
+      return;
+    }
+    this.loadingMessages = true;
+    try {
+      const q = this.searchQuery.trim();
+      const rows = q
+        ? await api.searchMessagesTab(this.activePeerId, q, this.filterTab, 250)
+        : await api.listMessagesTab(this.activePeerId, this.filterTab, 250);
+      this.messages = rows;
+    } catch (e) {
+      this.toast(`Load failed: ${String(e)}`, "error");
+    } finally {
+      this.loadingMessages = false;
+    }
+  }
+
+  async sendText(body: string): Promise<boolean> {
+    const trimmed = body.trim();
+    if (!trimmed || !this.activePeerId) return false;
+    try {
+      const replyId = this.replyTo?.id ?? null;
+      await api.sendText(this.activePeerId, trimmed, replyId);
+      this.replyTo = null;
+      await this.loadMessages();
+      return true;
+    } catch (e) {
+      this.toast(`Send failed: ${String(e)}`, "error");
+      return false;
+    }
+  }
+
+  async sendFilePaths(paths: string[], caption = "") {
+    if (!this.activePeerId) {
+      this.toast("Pair a device first to send files.", "error");
+      this.pairingOpen = true;
+      return;
+    }
+    for (const rawPath of paths) {
+      try {
+        let localPath = rawPath;
+        if (this.isAndroid && rawPath.startsWith("content://")) {
+          const staged = await api.stageContentUri(rawPath);
+          if (!staged.path) {
+            this.toast("Could not read selected file", "error");
+            continue;
+          }
+          localPath = staged.path;
+        }
+        await api.sendFile(this.activePeerId, localPath, caption);
+        caption = "";
+        await this.loadMessages();
+      } catch (e) {
+        this.toast(`File send failed: ${String(e)}`, "error");
+      }
+    }
+  }
+
+  async deleteMessage(messageId: string) {
+    try {
+      await api.deleteMessage(messageId);
+      this.messages = this.messages.filter((m) => m.id !== messageId);
+      this.toast("Message deleted", "success", 2000);
+    } catch (e) {
+      this.toast(`Delete failed: ${String(e)}`, "error");
+    }
+  }
+
+  async downloadAttachment(peerId: string, att: AttachmentRecord) {
+    try {
+      this.toast(`Downloading ${att.file_name}…`, "info", 2200);
+      const savedPath = await api.downloadAttachment(peerId, att);
+      await this.loadMessages();
+      this.toast(`Saved ${att.file_name}`, "success", 2600);
+      return savedPath;
+    } catch (e) {
+      this.toast(`Download failed: ${String(e)}`, "error", 4500);
+      return null;
+    }
+  }
+
+  async pullShares() {
+    try {
+      const items = await api.takePendingShares();
+      if (items.length > 0) {
+        this.pendingShares = [...this.pendingShares, ...items];
+      }
+    } catch {
+      // ignore on desktop
+    }
+  }
+
+  dismissShare(index: number) {
+    this.pendingShares = this.pendingShares.filter((_, i) => i !== index);
+  }
+
+  async sendSharedItem(index: number) {
+    const item = this.pendingShares[index];
+    if (!item) return;
+    this.dismissShare(index);
+    if (item.kind === "file" && item.path) {
+      await this.sendFilePaths([item.path]);
+    } else if (item.text) {
+      await this.sendText(item.text);
+    }
+  }
+
+  async sendAllShares() {
+    const items = [...this.pendingShares];
+    this.pendingShares = [];
+    for (const item of items) {
+      if (item.kind === "file" && item.path) {
+        await this.sendFilePaths([item.path]);
+      } else if (item.text) {
+        await this.sendText(item.text);
+      }
+    }
+  }
+
+  async installUpdate() {
+    const offer = this.pendingUpdate;
+    if (!offer || this.updateInstalling) return;
+    this.updateInstalling = true;
+    this.needsInstallPerm = false;
+    this.updateStatus = `Downloading ${offer.version_name}…`;
+    try {
+      const allowed = await api.canInstallUpdates();
+      if (!allowed) {
+        this.needsInstallPerm = true;
+        this.updateInstalling = false;
+        this.updateStatus = "Allow app installs once in Android Settings, then tap Install again.";
+        return;
+      }
+      const cert = this.appVersion?.certSha256 ?? null;
+      await api.installPendingUpdate(
+        offer.peer_id,
+        offer.blake3_hash,
+        offer.version_code,
+        cert,
+      );
+      this.updateStatus = "Confirm update in Android prompt…";
+    } catch (e) {
+      const msg = String(e);
+      if (msg.includes("PERMISSION_REQUIRED")) {
+        this.needsInstallPerm = true;
+        this.updateStatus = "Allow app installs once in Android Settings, then tap Install again.";
+      } else {
+        this.updateStatus = `Update failed: ${msg}`;
+        this.toast(`Update failed: ${msg}`, "error", 5000);
+      }
+      this.updateInstalling = false;
+    }
+  }
+
+  async dismissUpdate() {
+    this.pendingUpdate = null;
+    this.updateStatus = null;
+    await api.clearPendingUpdate().catch(() => {});
+  }
+
+  private async handleInboxEvent(ev: InboxEvent) {
+    switch (ev.event) {
+      case "peer_paired":
+        this.toast(`Paired with ${ev.display_name}`, "success");
+        await this.refreshPeers();
+        break;
+      case "peer_online":
+        this.onlineMap = { ...this.onlineMap, [ev.node_id]: true };
+        break;
+      case "message_received":
+        if (ev.peer_id === this.activePeerId) {
+          await this.loadMessages();
+        } else {
+          const p = this.peers.find((x) => x.node_id === ev.peer_id);
+          this.toast(`New message from ${p?.display_name ?? "paired device"}`, "info", 2600);
+        }
+        void this.refreshPeers();
+        break;
+      case "transfer_progress":
+        this.transfers = {
+          ...this.transfers,
+          [ev.attachment_id]: {
+            transfer_id: ev.transfer_id,
+            attachment_id: ev.attachment_id,
+            direction: ev.direction,
+            phase: ev.phase,
+            bytes_done: ev.bytes_done,
+            total_bytes: ev.total_bytes,
+            speed_bps: ev.speed_bps,
+          },
+        };
+        break;
+      case "transfer_completed": {
+        const next = { ...this.transfers };
+        delete next[ev.attachment_id];
+        this.transfers = next;
+        await this.loadMessages();
+        this.toast(`Transfer complete (${ev.avg_mbps.toFixed(1)} Mbps)`, "success", 2400);
+        break;
+      }
+      case "transfer_failed":
+        this.toast(`Transfer failed: ${ev.error}`, "error", 4500);
+        break;
+      case "update_available":
+        this.pendingUpdate = {
+          peer_id: ev.peer_id,
+          version_name: ev.version_name,
+          version_code: ev.version_code,
+          size_bytes: ev.size_bytes,
+          blake3_hash: ev.blake3_hash,
+          abi: ev.abi,
+          file_name: ev.file_name,
+        };
+        this.updateStatus = null;
+        this.toast(`Update ${ev.version_name} ready from paired laptop`, "info", 4000);
+        break;
+    }
+  }
+}
+
+export const store = new AppStore();

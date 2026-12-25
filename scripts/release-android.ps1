@@ -40,7 +40,7 @@ Write-Host "Building Super Send Android ARM64 release v$finalName (versionCode=$
 $env:ANDROID_HOME = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "$env:LOCALAPPDATA\Android\Sdk" }
 $env:NDK_HOME = if ($env:NDK_HOME) { $env:NDK_HOME } else { "$env:ANDROID_HOME\ndk\28.2.13676358" }
 $env:JAVA_HOME = if ($env:JAVA_HOME) { $env:JAVA_HOME } else { "C:\Program Files\Eclipse Adoptium\jdk-17.0.21.9-hotspot" }
-$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:JAVA_HOME\bin;$env:ANDROID_HOME\platform-tools;$env:PATH"
+$env:PATH = "C:\Users\jithu\AppData\Roaming\npm;$env:USERPROFILE\.cargo\bin;$env:JAVA_HOME\bin;$env:ANDROID_HOME\platform-tools;$env:PATH"
 $env:GRADLE_OPTS = "-Dorg.gradle.project.requireReleaseSigning=true"
 
 Push-Location $tauriDir

@@ -148,6 +148,19 @@ impl Database {
         Ok(())
     }
 
+    pub async fn rename_peer(&self, node_id: &str, new_name: &str) -> Result<()> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        sqlx::query("UPDATE peers SET display_name = ? WHERE node_id = ?")
+            .bind(trimmed)
+            .bind(node_id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
     pub async fn unpair_peer(&self, node_id: &str) -> Result<()> {
         sqlx::query("UPDATE peers SET trusted = 0 WHERE node_id = ?")
             .bind(node_id)

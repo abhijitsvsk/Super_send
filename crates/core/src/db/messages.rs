@@ -298,6 +298,157 @@ impl Database {
         Ok(())
     }
 
+    /// Loads recent messages for a conversation (`peer_id`) filtered by UI tab:
+    /// `"all"`, `"links"`, `"files"`, or `"media"`.
+    pub async fn list_messages_tab(
+        &self,
+        peer_id: &str,
+        tab: &str,
+        limit: i64,
+    ) -> Result<Vec<MessageRecord>> {
+        let rows: Vec<MessageRow> = match tab {
+            "links" => {
+                sqlx::query_as(
+                    "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
+                     FROM messages
+                     WHERE peer_id = ? AND (kind = 'url' OR (extracted_urls IS NOT NULL AND extracted_urls != '[]'))
+                     ORDER BY created_at DESC LIMIT ?",
+                )
+                .bind(peer_id)
+                .bind(limit)
+                .fetch_all(self.pool())
+                .await?
+            }
+            "files" => {
+                sqlx::query_as(
+                    "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
+                     FROM messages
+                     WHERE peer_id = ? AND kind IN ('file', 'archive')
+                     ORDER BY created_at DESC LIMIT ?",
+                )
+                .bind(peer_id)
+                .bind(limit)
+                .fetch_all(self.pool())
+                .await?
+            }
+            "media" => {
+                sqlx::query_as(
+                    "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
+                     FROM messages
+                     WHERE peer_id = ? AND kind IN ('image', 'video')
+                     ORDER BY created_at DESC LIMIT ?",
+                )
+                .bind(peer_id)
+                .bind(limit)
+                .fetch_all(self.pool())
+                .await?
+            }
+            _ => {
+                sqlx::query_as(
+                    "SELECT id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state
+                     FROM messages
+                     WHERE peer_id = ?
+                     ORDER BY created_at DESC LIMIT ?",
+                )
+                .bind(peer_id)
+                .bind(limit)
+                .fetch_all(self.pool())
+                .await?
+            }
+        };
+        let mut msgs = self.hydrate_messages(rows).await?;
+        msgs.reverse();
+        Ok(msgs)
+    }
+
+    /// Full-text search scoped to a single conversation (`peer_id`) and UI tab.
+    pub async fn search_messages_tab(
+        &self,
+        peer_id: &str,
+        query: &str,
+        tab: &str,
+        limit: i64,
+    ) -> Result<Vec<MessageRecord>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self.list_messages_tab(peer_id, tab, limit).await;
+        }
+        let safe_query = trimmed
+            .split_whitespace()
+            .map(|tok| format!("\"{}\"*", tok.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let rows: Vec<MessageRow> = match tab {
+            "links" => {
+                sqlx::query_as(
+                    "SELECT m.id, m.peer_id, m.sender_id, m.seq, m.kind, m.body, m.reply_to_id, m.extracted_urls, m.created_at, m.delivery_state
+                     FROM inbox_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE inbox_fts MATCH ? AND m.peer_id = ?
+                       AND (m.kind = 'url' OR (m.extracted_urls IS NOT NULL AND m.extracted_urls != '[]'))
+                     ORDER BY m.created_at DESC
+                     LIMIT ?",
+                )
+                .bind(safe_query)
+                .bind(peer_id)
+                .bind(limit)
+                .fetch_all(self.pool())
+                .await?
+            }
+            "files" => {
+                sqlx::query_as(
+                    "SELECT m.id, m.peer_id, m.sender_id, m.seq, m.kind, m.body, m.reply_to_id, m.extracted_urls, m.created_at, m.delivery_state
+                     FROM inbox_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE inbox_fts MATCH ? AND m.peer_id = ?
+                       AND m.kind IN ('file', 'archive')
+                     ORDER BY m.created_at DESC
+                     LIMIT ?",
+                )
+                .bind(safe_query)
+                .bind(peer_id)
+                .bind(limit)
+                .fetch_all(self.pool())
+                .await?
+            }
+            "media" => {
+                sqlx::query_as(
+                    "SELECT m.id, m.peer_id, m.sender_id, m.seq, m.kind, m.body, m.reply_to_id, m.extracted_urls, m.created_at, m.delivery_state
+                     FROM inbox_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE inbox_fts MATCH ? AND m.peer_id = ?
+                       AND m.kind IN ('image', 'video')
+                     ORDER BY m.created_at DESC
+                     LIMIT ?",
+                )
+                .bind(safe_query)
+                .bind(peer_id)
+                .bind(limit)
+                .fetch_all(self.pool())
+                .await?
+            }
+            _ => {
+                sqlx::query_as(
+                    "SELECT m.id, m.peer_id, m.sender_id, m.seq, m.kind, m.body, m.reply_to_id, m.extracted_urls, m.created_at, m.delivery_state
+                     FROM inbox_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE inbox_fts MATCH ? AND m.peer_id = ?
+                     ORDER BY m.created_at DESC
+                     LIMIT ?",
+                )
+                .bind(safe_query)
+                .bind(peer_id)
+                .bind(limit)
+                .fetch_all(self.pool())
+                .await?
+            }
+        };
+        let mut msgs = self.hydrate_messages(rows).await?;
+        msgs.reverse();
+        Ok(msgs)
+    }
+
     /// Loads recent messages for a conversation (`peer_id`), optionally filtered by `kind`.
     pub async fn list_messages(
         &self,

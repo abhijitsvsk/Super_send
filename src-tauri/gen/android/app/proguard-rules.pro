@@ -33,6 +33,15 @@
 -keep class dev.localinbox.app.LocalInboxPlugin { *; }
 -keep class dev.localinbox.app.IdentityKeyArgs { *; }
 -keep class dev.localinbox.app.TransferStateArgs { *; }
+-keep class dev.localinbox.app.StageUriArgs { *; }
 -keep class dev.localinbox.app.InstallApkArgs { *; }
 -keep class dev.localinbox.app.TransferForegroundService { *; }
 -keep class dev.localinbox.app.UpdateInstallReceiver { *; }
+
+# Keep barcode-scanner ML Kit / CameraX classes under R8 shrinking.
+-keep class com.google.android.gms.** { *; }
+-keep class androidx.camera.** { *; }
+-dontwarn androidx.camera.**
+-keepclasseswithmembernames class * {
+    native <methods>;
+}

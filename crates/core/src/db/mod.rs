@@ -196,4 +196,73 @@ mod tests {
             .await
             .unwrap());
     }
+
+    #[tokio::test]
+    async fn tab_filtering_scoped_search_and_peer_rename_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("tabs.db")).await.unwrap();
+
+        let mk = |id: &str, peer: &str, kind: &str, body: &str, ts: i64| MessageRecord {
+            id: id.into(),
+            peer_id: peer.into(),
+            sender_id: "me".into(),
+            seq: ts as u64,
+            kind: kind.into(),
+            body: body.into(),
+            reply_to_id: None,
+            extracted_urls: extract_urls(body),
+            created_at: ts,
+            delivery_state: "delivered".into(),
+            attachments: vec![],
+        };
+
+        db.insert_message(&mk("t1", "p1", "text", "plain alpha note", 1))
+            .await
+            .unwrap();
+        db.insert_message(&mk("t2", "p1", "text", "check https://example.com/alpha", 2))
+            .await
+            .unwrap();
+        db.insert_message(&mk("t3", "p1", "file", "report alpha.pdf", 3))
+            .await
+            .unwrap();
+        db.insert_message(&mk("t4", "p1", "archive", "backup.zip", 4))
+            .await
+            .unwrap();
+        db.insert_message(&mk("t5", "p1", "image", "photo alpha.png", 5))
+            .await
+            .unwrap();
+        db.insert_message(&mk("t6", "p1", "video", "clip.mp4", 6))
+            .await
+            .unwrap();
+        db.insert_message(&mk("t7", "p2", "file", "other peer alpha.pdf", 7))
+            .await
+            .unwrap();
+
+        assert_eq!(db.list_messages_tab("p1", "all", 50).await.unwrap().len(), 6);
+        assert_eq!(db.list_messages_tab("p1", "links", 50).await.unwrap().len(), 1);
+        assert_eq!(db.list_messages_tab("p1", "files", 50).await.unwrap().len(), 2);
+        assert_eq!(db.list_messages_tab("p1", "media", 50).await.unwrap().len(), 2);
+
+        let found_files = db
+            .search_messages_tab("p1", "alpha", "files", 50)
+            .await
+            .unwrap();
+        assert_eq!(found_files.len(), 1);
+        assert_eq!(found_files[0].id, "t3");
+
+        let found_all = db
+            .search_messages_tab("p1", "alpha", "all", 50)
+            .await
+            .unwrap();
+        assert_eq!(found_all.len(), 4);
+
+        db.upsert_paired_peer("p1", "Old Name", "android", &[])
+            .await
+            .unwrap();
+        db.rename_peer("p1", "Pixel Phone").await.unwrap();
+        assert_eq!(
+            db.get_peer("p1").await.unwrap().unwrap().display_name,
+            "Pixel Phone"
+        );
+    }
 }
