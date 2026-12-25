@@ -13,4 +13,5 @@ Thumbs.db
 *.aab
 *.jks
 *.keystore
+tests/maestro/artifacts*/
 .env

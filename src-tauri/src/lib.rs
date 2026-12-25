@@ -23,8 +23,19 @@ pub struct SharedItem {
     pub mime_type: Option<String>,
 }
 
+#[cfg(not(target_os = "android"))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppVersionInfo {
+    pub version_name: String,
+    pub version_code: i64,
+    pub abi: String,
+    pub cert_sha256: Option<String>,
+    pub updates_dir: Option<String>,
+}
+
 #[cfg(target_os = "android")]
-pub use android_bridge::SharedItem;
+pub use android_bridge::{AppVersionInfo, SharedItem};
 
 struct AppState {
     service: InboxService,
@@ -181,6 +192,126 @@ async fn take_pending_shares(app: tauri::AppHandle) -> Result<Vec<SharedItem>, S
     }
 }
 
+#[tauri::command]
+async fn get_app_version(app: tauri::AppHandle) -> Result<AppVersionInfo, String> {
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        return bridge.get_app_version().await;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(AppVersionInfo {
+            version_name: env!("CARGO_PKG_VERSION").to_string(),
+            version_code: 0,
+            abi: std::env::consts::ARCH.to_string(),
+            cert_sha256: None,
+            updates_dir: None,
+        })
+    }
+}
+
+#[tauri::command]
+async fn can_install_updates(app: tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        return bridge.can_install_updates().await;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn open_install_permission_settings(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        return bridge.open_install_permission_settings().await;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn offer_android_update(
+    state: State<'_, AppState>,
+    peer_id: String,
+    apk_path: String,
+    version_name: String,
+    version_code: i32,
+    abi: String,
+) -> Result<String, String> {
+    state
+        .service
+        .offer_android_update(
+            &peer_id,
+            &PathBuf::from(apk_path),
+            &version_name,
+            version_code,
+            &abi,
+        )
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_pending_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    peer_id: String,
+    blake3_hash: String,
+    version_code: i64,
+    expected_cert_sha256: Option<String>,
+) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        if !bridge.can_install_updates().await? {
+            return Err("PERMISSION_REQUIRED".to_string());
+        }
+        let info = bridge.get_app_version().await?;
+        let updates_dir = info
+            .updates_dir
+            .map(PathBuf::from)
+            .ok_or_else(|| "Android updates cache dir unavailable".to_string())?;
+        let apk_path = state
+            .service
+            .download_update_apk(&peer_id, &blake3_hash, &updates_dir)
+            .await
+            .map_err(|e| e.to_string())?;
+        let path_str = apk_path.to_string_lossy().to_string();
+        bridge
+            .install_apk(&path_str, version_code, expected_cert_sha256.as_deref())
+            .await?;
+        return Ok(path_str);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, state, peer_id, blake3_hash, version_code, expected_cert_sha256);
+        Err("APK installation is only supported on Android".to_string())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt().with_env_filter("info").try_init().ok();
@@ -314,6 +445,11 @@ pub fn run() {
             sync_peer,
             download_attachment,
             take_pending_shares,
+            get_app_version,
+            can_install_updates,
+            open_install_permission_settings,
+            offer_android_update,
+            install_pending_update,
         ])
         .run(tauri::generate_context!())
         .expect("error running Super Send");

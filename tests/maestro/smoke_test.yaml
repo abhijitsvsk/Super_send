@@ -1,0 +1,18 @@
+appId: dev.localinbox.app
+---
+- launchApp:
+    clearState: false
+- assertVisible: "Super Send — Test UI"
+- assertVisible: "Node:.*"
+- assertVisible: "Messages \\(Sent & Received\\)"
+- assertVisible: "Received / Shared Files"
+- takeScreenshot: "01_home"
+- runFlow:
+    when:
+      notVisible: "Show Pairing Ticket"
+    commands:
+      - tapOn: "1-Time Device Pairing"
+- tapOn: "Show Pairing Ticket"
+- assertVisible: "localinbox://pair/.*"
+- assertVisible: "Copy Ticket"
+- takeScreenshot: "02_pairing_ticket"

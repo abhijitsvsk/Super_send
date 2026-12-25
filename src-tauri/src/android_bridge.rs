@@ -41,6 +41,30 @@ struct TransferStateRequest<'a> {
     label: Option<&'a str>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppVersionInfo {
+    pub version_name: String,
+    pub version_code: i64,
+    pub abi: String,
+    pub cert_sha256: Option<String>,
+    pub updates_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AllowedResponse {
+    allowed: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallApkRequest<'a> {
+    path: &'a str,
+    expected_version_code: i64,
+    expected_cert_sha256: Option<&'a str>,
+}
+
 #[derive(Deserialize)]
 struct OkResponse {
     #[allow(dead_code)]
@@ -91,6 +115,52 @@ impl<R: Runtime> AndroidBridge<R> {
                     active,
                     active_count,
                     label,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn get_app_version(&self) -> Result<AppVersionInfo, String> {
+        self.0
+            .run_mobile_plugin_async("getAppVersion", ())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn can_install_updates(&self) -> Result<bool, String> {
+        let resp: AllowedResponse = self
+            .0
+            .run_mobile_plugin_async("canInstallUpdates", ())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp.allowed)
+    }
+
+    pub async fn open_install_permission_settings(&self) -> Result<(), String> {
+        let _: OkResponse = self
+            .0
+            .run_mobile_plugin_async("openInstallPermissionSettings", ())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn install_apk(
+        &self,
+        path: &str,
+        expected_version_code: i64,
+        expected_cert_sha256: Option<&str>,
+    ) -> Result<(), String> {
+        let _: OkResponse = self
+            .0
+            .run_mobile_plugin_async(
+                "installApk",
+                InstallApkRequest {
+                    path,
+                    expected_version_code,
+                    expected_cert_sha256,
                 },
             )
             .await

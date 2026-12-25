@@ -5,59 +5,94 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Super Send (Test UI)</title>
   <style>
-    body { font-family: system-ui, sans-serif; max-width: 780px; margin: 16px auto; padding: 0 12px; background: #f6f7f9; color: #111; }
-    section { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
-    h2 { margin: 0 0 8px; font-size: 15px; }
+    body { font-family: system-ui, sans-serif; max-width: 780px; margin: 12px auto; padding: 0 10px; background: #f6f7f9; color: #111; }
+    section { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+    h2 { margin: 0 0 6px; font-size: 15px; }
+    h3 { margin: 8px 0 4px; font-size: 13px; color: #333; }
+    summary { cursor: pointer; font-weight: 600; font-size: 14px; }
     input, button, select { padding: 6px 10px; font-size: 14px; }
     input[type="text"] { width: 100%; box-sizing: border-box; margin: 4px 0; }
     button { cursor: pointer; margin-right: 6px; margin-top: 4px; }
     .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
     pre { background: #f0f2f5; padding: 8px; border-radius: 6px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
-    #timeline { max-height: 280px; overflow-y: auto; border: 1px solid #eee; padding: 8px; }
-    .msg { padding: 6px 8px; border-bottom: 1px solid #f0f0f0; font-size: 13px; }
-    .meta { color: #666; font-size: 11px; }
+    #timeline { min-height: 120px; max-height: 280px; overflow-y: auto; border: 1px solid #ddd; border-radius: 6px; padding: 6px; background: #fafafa; }
+    #filesBox { min-height: 36px; border: 1px solid #ddd; border-radius: 6px; padding: 6px; background: #fafafa; font-size: 13px; }
+    .msg { padding: 6px 8px; border-bottom: 1px solid #e8e8e8; font-size: 13px; }
+    .msg-from-me { background: #eef6ff; }
+    .msg-from-peer { background: #fff; }
+    .meta { color: #555; font-size: 11px; }
+    .empty { color: #777; font-size: 12px; padding: 4px; }
+    #updateBanner { display: none; margin-bottom: 8px; padding: 8px; border: 1px solid #0b57d0; border-radius: 6px; background: #eef4ff; }
   </style>
 </head>
 <body>
-  <h1 style="font-size:18px;">Super Send — Minimal Test UI</h1>
+  <h1 style="font-size:17px; margin: 4px 0 8px;">Super Send — Test UI</h1>
+  <div id="status" class="meta" style="margin-bottom:8px;">Starting engine...</div>
+
+  <div id="updateBanner">
+    <div id="updateText" style="font-size:13px; margin-bottom:4px;"></div>
+    <button id="btnInstallUpdate">Install Update</button>
+    <button id="btnAllowInstall" style="display:none;">Allow Install Permission</button>
+  </div>
 
   <section>
-    <h2>1. This Device (1-Time Pairing)</h2>
-    <div id="status" class="meta">Starting engine...</div>
-    <div class="row">
-      <button id="btnTicket">Show Pairing Ticket</button>
-      <button id="btnCopyTicket" style="display:none;">Copy Ticket</button>
-      <button id="btnRefresh">Refresh Peers &amp; History</button>
+    <div class="row" style="justify-content: space-between;">
+      <h2 style="margin:0;">Inbox — Messages &amp; Received Files</h2>
+      <button id="btnRefresh">Refresh</button>
     </div>
-    <pre id="ticketOut" style="display:none;"></pre>
-    <input id="ticketIn" type="text" placeholder="Paste other device's localinbox://pair/... ticket" />
-    <button id="btnPair">Pair Device (1-time)</button>
-    <div id="pairOut" class="meta"></div>
-  </section>
+    <div class="row" style="margin:6px 0;">
+      <select id="peerSelect" style="flex:1;"></select>
+      <button id="btnSync">Sync Missed</button>
+    </div>
+    <div class="row" style="margin-bottom:6px;">
+      <input id="searchIn" type="text" placeholder="Search messages, links, filenames..." style="flex:1;" />
+      <button id="btnSearch">Search</button>
+      <button id="btnClearSearch">Clear</button>
+    </div>
 
-  <section>
-    <h2>2. Active Peer &amp; Send</h2>
-    <select id="peerSelect"></select>
+    <h3>Messages (Sent &amp; Received)</h3>
+    <div id="timeline"><div class="empty">No messages yet.</div></div>
+
+    <h3>Received / Shared Files</h3>
+    <div id="filesBox"><div class="empty">No files yet.</div></div>
+
+    <h3>Send</h3>
     <input id="msgIn" type="text" placeholder="Type a message, link, or note..." />
     <div class="row">
       <button id="btnSendText">Send Text / Link</button>
+      <button id="btnCheckShares">Check Shared Items</button>
+    </div>
+    <div class="row" style="margin-top:4px;">
       <input id="filePathIn" type="text" placeholder="Full file path (e.g. C:\path\to\file.zip)" style="flex:1;" />
       <button id="btnSendFile">Send File</button>
-      <button id="btnSync">Sync Missed</button>
-      <button id="btnCheckShares">Check Shared Items</button>
     </div>
     <div id="sharesOut" class="meta"></div>
     <div id="progressOut" class="meta"></div>
   </section>
 
   <section>
-    <h2>3. Search &amp; Saved History (SQLite FTS5)</h2>
-    <div class="row">
-      <input id="searchIn" type="text" placeholder="Search messages, URLs, filenames..." style="flex:1;" />
-      <button id="btnSearch">Search</button>
-      <button id="btnClearSearch">Clear</button>
-    </div>
-    <div id="timeline"></div>
+    <details id="pairingDetails" open>
+      <summary>1-Time Device Pairing</summary>
+      <div class="row" style="margin-top:6px;">
+        <button id="btnTicket">Show Pairing Ticket</button>
+        <button id="btnCopyTicket" style="display:none;">Copy Ticket</button>
+      </div>
+      <pre id="ticketOut" style="display:none;"></pre>
+      <input id="ticketIn" type="text" placeholder="Paste other device's localinbox://pair/... ticket" />
+      <button id="btnPair">Pair Device (1-time)</button>
+      <div id="pairOut" class="meta"></div>
+    </details>
+  </section>
+
+  <section>
+    <details id="otaDetails">
+      <summary>Push APK Update to Paired Phone (Laptop Tool)</summary>
+      <div class="row" style="margin-top:6px;">
+        <input id="apkPathIn" type="text" placeholder="Full APK path (...app-universal-release.apk)" style="flex:1;" />
+        <input id="apkVerCodeIn" type="text" placeholder="versionCode (e.g. 1002)" style="width:150px;" />
+        <button id="btnOfferUpdate">Push APK Update</button>
+      </div>
+    </details>
   </section>
 
   <script>
@@ -67,12 +102,22 @@
     const invoke = tauriCore ? tauriCore.invoke : async () => { throw new Error('Tauri IPC bridge unavailable'); };
     const listen = tauriEvent ? tauriEvent.listen : async () => {};
 
+    let myNodeId = '';
+    let peerNames = {};
+    let pendingUpdate = null;
+
     async function refreshPeers() {
       const peers = await invoke('list_peers');
       const sel = $('peerSelect');
       const prev = sel.value;
-      sel.innerHTML = '<option value="self">Saved Notes (Local)</option>';
+      peerNames = {};
+      sel.textContent = '';
+      const selfOpt = document.createElement('option');
+      selfOpt.value = 'self';
+      selfOpt.textContent = 'Saved Notes (This Device)';
+      sel.appendChild(selfOpt);
       for (const p of peers) {
+        peerNames[p.node_id] = p.display_name;
         const opt = document.createElement('option');
         opt.value = p.node_id;
         opt.textContent = `${p.display_name} (${p.device_kind})`;
@@ -80,6 +125,7 @@
       }
       if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
       else if (peers.length > 0) sel.value = peers[0].node_id;
+      $('pairingDetails').open = peers.length === 0;
     }
 
     async function refreshMessages() {
@@ -90,41 +136,72 @@
 
     function renderMessages(msgs) {
       const box = $('timeline');
+      const filesBox = $('filesBox');
       box.textContent = '';
-      for (const m of msgs) {
+      filesBox.textContent = '';
+      let fileCount = 0;
+
+      if (!msgs || msgs.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = 'No messages yet for this device.';
+        box.appendChild(empty);
+      }
+
+      for (const m of (msgs || [])) {
+        const fromMe = myNodeId && m.sender_id === myNodeId;
+        const who = fromMe ? 'You' : (peerNames[m.sender_id] || 'Peer');
+
         const div = document.createElement('div');
-        div.className = 'msg';
+        div.className = `msg ${fromMe ? 'msg-from-me' : 'msg-from-peer'}`;
 
         const meta = document.createElement('div');
         meta.className = 'meta';
-        meta.textContent = `${m.kind} · seq=${m.seq} · ${m.delivery_state} · ${new Date(m.created_at).toLocaleString()}`;
+        meta.textContent = `${who} · ${m.kind} · ${m.delivery_state} · ${new Date(m.created_at).toLocaleString()}`;
         div.appendChild(meta);
 
-        const body = document.createElement('div');
-        body.textContent = m.body || '';
-        div.appendChild(body);
+        if (m.body) {
+          const body = document.createElement('div');
+          body.textContent = m.body;
+          div.appendChild(body);
+        }
 
         for (const a of (m.attachments || [])) {
-          const attDiv = document.createElement('div');
+          fileCount += 1;
           const sizeMiB = (a.size_bytes / (1024 * 1024)).toFixed(2);
-          attDiv.textContent = `📎 ${a.file_name} (${sizeMiB} MiB) ${a.local_path ? '→ ' + a.local_path : '[pending]'}`;
-          if (!a.local_path) {
-            const btn = document.createElement('button');
-            btn.textContent = 'Download';
-            btn.onclick = async () => {
-              try {
-                await invoke('download_attachment', { peerId: m.peer_id, attachment: a });
-                await refreshMessages();
-              } catch (e) {
-                $('progressOut').textContent = 'Download error: ' + e;
-              }
-            };
-            attDiv.appendChild(btn);
-          }
-          div.appendChild(attDiv);
+          const makeAttNode = () => {
+            const attDiv = document.createElement('div');
+            attDiv.style.marginTop = '4px';
+            const status = a.local_path ? `saved → ${a.local_path}` : '[pending download]';
+            attDiv.textContent = `📎 ${a.file_name} (${sizeMiB} MiB) · ${who} · ${status}`;
+            if (!a.local_path) {
+              const btn = document.createElement('button');
+              btn.textContent = 'Download';
+              btn.onclick = async () => {
+                try {
+                  await invoke('download_attachment', { peerId: m.peer_id, attachment: a });
+                  await refreshMessages();
+                } catch (e) {
+                  $('progressOut').textContent = 'Download error: ' + e;
+                }
+              };
+              attDiv.appendChild(btn);
+            }
+            return attDiv;
+          };
+          div.appendChild(makeAttNode());
+          filesBox.appendChild(makeAttNode());
         }
         box.appendChild(div);
       }
+
+      if (fileCount === 0) {
+        const emptyF = document.createElement('div');
+        emptyF.className = 'empty';
+        emptyF.textContent = 'No files sent or received yet.';
+        filesBox.appendChild(emptyF);
+      }
+
       box.scrollTop = box.scrollHeight;
     }
 
@@ -239,6 +316,62 @@
       }
     };
 
+    $('btnOfferUpdate').onclick = async () => {
+      try {
+        const peerId = $('peerSelect').value;
+        const apkPath = $('apkPathIn').value.trim();
+        const code = parseInt($('apkVerCodeIn').value.trim(), 10);
+        if (!peerId || peerId === 'self') throw new Error('Select a paired phone peer first');
+        if (!apkPath) throw new Error('Enter APK path');
+        if (!Number.isInteger(code) || code <= 0) throw new Error('Enter valid positive versionCode');
+        $('progressOut').textContent = 'Staging and offering update APK...';
+        const hash = await invoke('offer_android_update', {
+          peerId,
+          apkPath,
+          versionName: '0.1.' + code,
+          versionCode: code,
+          abi: 'arm64-v8a',
+        });
+        $('progressOut').textContent = `Update offered (code=${code}, blake3=${hash.slice(0, 12)}...)`;
+      } catch (e) {
+        $('progressOut').textContent = 'Offer update error: ' + e;
+      }
+    };
+
+    $('btnAllowInstall').onclick = async () => {
+      try {
+        await invoke('open_install_permission_settings');
+      } catch (e) {
+        $('progressOut').textContent = 'Settings error: ' + e;
+      }
+    };
+
+    $('btnInstallUpdate').onclick = async () => {
+      if (!pendingUpdate) return;
+      try {
+        $('progressOut').textContent = 'Downloading & verifying update APK...';
+        await invoke('install_pending_update', {
+          peerId: pendingUpdate.peer_id,
+          blake3Hash: pendingUpdate.blake3_hash,
+          versionCode: pendingUpdate.version_code,
+          expectedCertSha256: null,
+        });
+        $('progressOut').textContent = 'Update verified — confirm in Android dialog.';
+      } catch (e) {
+        if (String(e).includes('PERMISSION_REQUIRED')) {
+          $('btnAllowInstall').style.display = 'inline-block';
+          $('progressOut').textContent = 'Tap "Allow Install Permission", enable it, then tap "Install Update" again.';
+        } else {
+          $('progressOut').textContent = 'Install update error: ' + e;
+        }
+      }
+    };
+
+    window.addEventListener('supersend-update-status', (ev) => {
+      const d = ev.detail || {};
+      $('progressOut').textContent = `Update (${d.status || 'info'}): ${d.message || ''}`;
+    });
+
     $('btnCheckShares').onclick = checkPendingShares;
     $('btnRefresh').onclick = async () => { await refreshPeers(); await refreshMessages(); await checkPendingShares(); };
     $('peerSelect').onchange = refreshMessages;
@@ -253,7 +386,13 @@
           throw new Error('Tauri IPC bridge missing (window.__TAURI__)');
         }
         const info = await invoke('device_info');
-        $('status').textContent = `Node: ${info.node_id.slice(0,16)}... | Gateways: ${(info.gateways || []).join(', ') || 'none'} | Local-only (RelayMode::Disabled, BBR3)`;
+        myNodeId = info.node_id || '';
+        let verLabel = '';
+        try {
+          const ver = await invoke('get_app_version');
+          verLabel = ` | v${ver.versionName} (${ver.versionCode || 'desktop'})`;
+        } catch (_) {}
+        $('status').textContent = `Node: ${info.node_id.slice(0,16)}...${verLabel} | Gateways: ${(info.gateways || []).join(', ') || 'none'} | Local-only`;
         await refreshPeers();
         await refreshMessages();
         await checkPendingShares();
@@ -279,6 +418,15 @@
           } else if (p.event === 'message_received' || p.event === 'peer_paired') {
             await refreshPeers();
             await refreshMessages();
+          } else if (p.event === 'update_available') {
+            pendingUpdate = p;
+            const mb = (p.size_bytes / (1024 * 1024)).toFixed(1);
+            $('updateText').textContent = `Update available: v${p.version_name} (code ${p.version_code}, ${mb} MiB)`;
+            $('updateBanner').style.display = 'block';
+            try {
+              const allowed = await invoke('can_install_updates');
+              $('btnAllowInstall').style.display = allowed ? 'none' : 'inline-block';
+            } catch (_) {}
           }
         });
       } catch (e) {

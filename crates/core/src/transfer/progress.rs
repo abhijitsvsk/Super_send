@@ -42,6 +42,15 @@ pub enum InboxEvent {
         transfer_id: String,
         error: String,
     },
+    UpdateAvailable {
+        peer_id: String,
+        version_name: String,
+        version_code: i32,
+        size_bytes: u64,
+        blake3_hash: String,
+        abi: String,
+        file_name: String,
+    },
 }
 
 pub struct ProgressSampler {

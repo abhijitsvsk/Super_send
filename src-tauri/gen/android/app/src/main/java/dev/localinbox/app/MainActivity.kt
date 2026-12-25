@@ -10,6 +10,9 @@ import android.os.Bundle
 import androidx.activity.enableEdgeToEdge
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import android.view.View
 
 class MainActivity : TauriActivity() {
   private var multicastLock: WifiManager.MulticastLock? = null
@@ -17,6 +20,20 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+
+    // Keep WebView safely clear of Android status bar, cutouts, gesture bar, and IME keyboard.
+    findViewById<View>(android.R.id.content)?.let { root ->
+      ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+        val bars = insets.getInsets(
+          WindowInsetsCompat.Type.systemBars() or
+            WindowInsetsCompat.Type.displayCutout() or
+            WindowInsetsCompat.Type.ime()
+        )
+        v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+        insets
+      }
+      ViewCompat.requestApplyInsets(root)
+    }
 
     // Stage cold-start Share-Sheet intent before WebView/plugin loads so it is never lost.
     if (intent?.action == Intent.ACTION_SEND || intent?.action == Intent.ACTION_SEND_MULTIPLE) {

@@ -1,30 +1,33 @@
 {
-  "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Super Send",
-  "version": "0.1.0",
-  "identifier": "dev.localinbox.app",
-  "build": {
-    "frontendDist": "../ui-test"
-  },
-  "app": {
-    "withGlobalTauri": true,
-    "windows": [
-      {
-        "title": "Super Send (Test UI)",
-        "width": 840,
-        "height": 680
-      }
-    ],
-    "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'"
-    }
-  },
-  "bundle": {
-    "active": true,
-    "targets": "all",
-    "icon": [
-      "icons/icon.png",
-      "icons/icon.ico"
-    ]
-  }
+    "$schema":  "https://schema.tauri.app/config/2",
+    "productName":  "Super Send",
+    "version":  "0.1.0",
+    "identifier":  "dev.localinbox.app",
+    "build":  {
+                  "frontendDist":  "../ui-test"
+              },
+    "app":  {
+                "withGlobalTauri":  true,
+                "windows":  [
+                                {
+                                    "title":  "Super Send (Test UI)",
+                                    "width":  840,
+                                    "height":  680
+                                }
+                            ],
+                "security":  {
+                                 "csp":  "default-src \u0027self\u0027; connect-src \u0027self\u0027 ipc: http://ipc.localhost https://ipc.localhost; script-src \u0027self\u0027 \u0027unsafe-inline\u0027; style-src \u0027self\u0027 \u0027unsafe-inline\u0027"
+                             }
+            },
+    "bundle":  {
+                   "active":  true,
+                   "targets":  "all",
+                   "android":  {
+                                   "versionCode":  1002
+                               },
+                   "icon":  [
+                                "icons/icon.png",
+                                "icons/icon.ico"
+                            ]
+               }
 }

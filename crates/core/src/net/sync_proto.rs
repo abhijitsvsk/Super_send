@@ -59,6 +59,19 @@ pub enum SyncFrame {
         attachment_id: String,
         blake3_hash: String,
     },
+    /// Offered only between already-paired trusted peers to push an updated Android APK over LAN/hotspot.
+    UpdateOffer {
+        version_name: String,
+        version_code: i32,
+        size_bytes: u64,
+        blake3_hash: String,
+        abi: String,
+        file_name: String,
+    },
+    UpdateAck {
+        accepted: bool,
+        reason: Option<String>,
+    },
     Error {
         reason: String,
     },

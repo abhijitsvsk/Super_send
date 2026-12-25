@@ -1,3 +1,4 @@
+import java.io.File
 import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -30,10 +31,21 @@ android {
         if (keystorePropsFile.exists()) {
             create("release") {
                 val props = Properties().apply { keystorePropsFile.inputStream().use { load(it) } }
-                storeFile = file(props.getProperty("storeFile"))
+                val rawStorePath = props.getProperty("storeFile")
+                    ?: throw GradleException("keystore.properties is missing 'storeFile'")
+                val resolvedStore = File(rawStorePath).let { f ->
+                    if (f.isAbsolute) f else rootProject.file(rawStorePath)
+                }
+                if (!resolvedStore.exists()) {
+                    throw GradleException("Release keystore not found at: ${resolvedStore.absolutePath}")
+                }
+                storeFile = resolvedStore
                 storePassword = props.getProperty("storePassword")
+                    ?: throw GradleException("keystore.properties is missing 'storePassword'")
                 keyAlias = props.getProperty("keyAlias")
+                    ?: throw GradleException("keystore.properties is missing 'keyAlias'")
                 keyPassword = props.getProperty("keyPassword")
+                    ?: throw GradleException("keystore.properties is missing 'keyPassword'")
             }
         }
     }
@@ -51,7 +63,14 @@ android {
             }
         }
         getByName("release") {
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            val requireReleaseSigning = (project.findProperty("requireReleaseSigning")?.toString()?.toBoolean()) ?: false
+            val releaseConfig = signingConfigs.findByName("release")
+            if (requireReleaseSigning && releaseConfig == null) {
+                throw GradleException(
+                    "Release signing required (-PrequireReleaseSigning=true), but src-tauri/gen/android/keystore.properties was not found."
+                )
+            }
+            signingConfig = releaseConfig ?: signingConfigs.getByName("debug")
             optimization {
                enable = true
             }

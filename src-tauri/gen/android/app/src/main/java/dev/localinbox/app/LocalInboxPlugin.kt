@@ -1,15 +1,21 @@
 package dev.localinbox.app
 
 import android.app.Activity
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.webkit.WebView
+import androidx.core.content.pm.PackageInfoCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -18,9 +24,11 @@ import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.lang.ref.WeakReference
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -41,6 +49,13 @@ class TransferStateArgs {
   var label: String? = null
 }
 
+@InvokeArg
+class InstallApkArgs {
+  var path: String? = null
+  var expectedVersionCode: Long = 0L
+  var expectedCertSha256: String? = null
+}
+
 @TauriPlugin
 class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
   companion object {
@@ -59,6 +74,22 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Volatile
     private var activeWebView: WeakReference<WebView>? = null
+
+    fun reportInstallStatus(status: String, message: String) {
+      val wv = activeWebView?.get() ?: return
+      val safeStatus = status.replace("'", "")
+      val safeMsg = message.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ")
+      wv.post {
+        try {
+          wv.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('supersend-update-status', { detail: { status: '$safeStatus', message: '$safeMsg' } }));",
+            null
+          )
+        } catch (_: Throwable) {
+          // Ignore if WebView is shutting down.
+        }
+      }
+    }
 
     fun stageIntent(context: Context, intent: Intent?) {
       if (intent == null) return
@@ -198,6 +229,17 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
     if (activity.intent?.action == Intent.ACTION_SEND || activity.intent?.action == Intent.ACTION_SEND_MULTIPLE) {
       activity.intent = Intent(Intent.ACTION_MAIN)
     }
+    // Clear any stale downloaded update APKs on startup so cache stays lean.
+    stagingExecutor.execute {
+      try {
+        val dir = File(activity.applicationContext.cacheDir, "updates")
+        if (dir.exists()) {
+          dir.deleteRecursively()
+        }
+      } catch (_: Throwable) {
+        // Ignore cleanup errors.
+      }
+    }
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -251,6 +293,193 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
     } catch (t: Throwable) {
       invoke.reject("Foreground service update failed: ${t.message ?: t.javaClass.simpleName}")
     }
+  }
+
+  @Command
+  fun getAppVersion(invoke: Invoke) {
+    try {
+      val ctx = activity.applicationContext
+      val info = getInstalledPackageInfo(ctx)
+      val certHex = extractCertSha256(info)
+      val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
+      val ret = JSObject().apply {
+        put("versionName", info.versionName ?: "0.0.0")
+        put("versionCode", PackageInfoCompat.getLongVersionCode(info))
+        put("abi", abi)
+        put("certSha256", certHex)
+        put("updatesDir", File(ctx.cacheDir, "updates").absolutePath)
+      }
+      invoke.resolve(ret)
+    } catch (t: Throwable) {
+      invoke.reject("Failed to read app version: ${t.message ?: t.javaClass.simpleName}")
+    }
+  }
+
+  @Command
+  fun canInstallUpdates(invoke: Invoke) {
+    val allowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      activity.packageManager.canRequestPackageInstalls()
+    } else {
+      true
+    }
+    invoke.resolve(JSObject().apply { put("allowed", allowed) })
+  }
+
+  @Command
+  fun openInstallPermissionSettings(invoke: Invoke) {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val intent = Intent(
+          Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+          Uri.parse("package:${activity.packageName}")
+        ).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        activity.startActivity(intent)
+      }
+      invoke.resolve(JSObject().apply { put("ok", true) })
+    } catch (t: Throwable) {
+      invoke.reject("Failed to open install permission settings: ${t.message ?: t.javaClass.simpleName}")
+    }
+  }
+
+  @Command
+  fun installApk(invoke: Invoke) {
+    val args = invoke.parseArgs(InstallApkArgs::class.java)
+    val apkPath = args.path
+    if (apkPath.isNullOrBlank()) {
+      invoke.reject("No APK path provided")
+      return
+    }
+    val ctx = activity.applicationContext
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.packageManager.canRequestPackageInstalls()) {
+      invoke.reject("Install unknown apps permission is not granted")
+      return
+    }
+
+    stagingExecutor.execute {
+      try {
+        val updatesRoot = File(ctx.cacheDir, "updates").canonicalFile
+        val apkFile = File(apkPath).canonicalFile
+        if (!apkFile.exists() || !apkFile.isFile) {
+          invoke.reject("Update APK not found")
+          return@execute
+        }
+        val rootPrefix = updatesRoot.path + File.separator
+        if (!apkFile.path.startsWith(rootPrefix)) {
+          invoke.reject("Update APK path is outside cache/updates")
+          return@execute
+        }
+
+        val installed = getInstalledPackageInfo(ctx)
+        val installedCode = PackageInfoCompat.getLongVersionCode(installed)
+        val installedCert = extractCertSha256(installed)
+
+        val archive = getArchivePackageInfo(ctx, apkFile.path)
+          ?: run {
+            invoke.reject("Downloaded file is not a valid Android APK")
+            return@execute
+          }
+        if (archive.packageName != ctx.packageName) {
+          invoke.reject("Package name mismatch: ${archive.packageName}")
+          return@execute
+        }
+        val archiveCode = PackageInfoCompat.getLongVersionCode(archive)
+        if (archiveCode <= installedCode) {
+          invoke.reject("Refusing downgrade/same version ($archiveCode <= $installedCode)")
+          return@execute
+        }
+        if (args.expectedVersionCode > 0L && archiveCode != args.expectedVersionCode) {
+          invoke.reject("APK versionCode mismatch ($archiveCode != ${args.expectedVersionCode})")
+          return@execute
+        }
+        val archiveCert = extractCertSha256(archive)
+        if (archiveCert == null || installedCert == null || !archiveCert.equals(installedCert, ignoreCase = true)) {
+          invoke.reject("Signing certificate does not match installed app")
+          return@execute
+        }
+        if (!args.expectedCertSha256.isNullOrBlank() && !archiveCert.equals(args.expectedCertSha256, ignoreCase = true)) {
+          invoke.reject("Signing certificate does not match expected fingerprint")
+          return@execute
+        }
+
+        val installer = ctx.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        params.setAppPackageName(ctx.packageName)
+        params.setSize(apkFile.length())
+        val sessionId = installer.createSession(params)
+
+        installer.openSession(sessionId).use { session ->
+          session.openWrite("supersend-update", 0, apkFile.length()).use { out ->
+            FileInputStream(apkFile).use { input ->
+              val buf = ByteArray(COPY_BUFFER_BYTES)
+              while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                out.write(buf, 0, read)
+              }
+            }
+            session.fsync(out)
+          }
+
+          val resultIntent = Intent(ctx, UpdateInstallReceiver::class.java).apply {
+            action = UpdateInstallReceiver.ACTION_INSTALL_RESULT
+          }
+          val mutFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+          val pendingIntent = PendingIntent.getBroadcast(
+            ctx,
+            sessionId,
+            resultIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or mutFlag
+          )
+          session.commit(pendingIntent.intentSender)
+        }
+
+        invoke.resolve(JSObject().apply { put("ok", true) })
+      } catch (t: Throwable) {
+        invoke.reject("Failed to launch APK installer: ${t.message ?: t.javaClass.simpleName}")
+      }
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun getInstalledPackageInfo(context: Context): PackageInfo {
+    val pm = context.packageManager
+    val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+    } else {
+      PackageManager.GET_SIGNATURES
+    }
+    return pm.getPackageInfo(context.packageName, flags)
+  }
+
+  @Suppress("DEPRECATION")
+  private fun getArchivePackageInfo(context: Context, apkPath: String): PackageInfo? {
+    val pm = context.packageManager
+    val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+    } else {
+      PackageManager.GET_SIGNATURES
+    }
+    return pm.getPackageArchiveInfo(apkPath, flags)
+  }
+
+  @Suppress("DEPRECATION")
+  private fun extractCertSha256(info: PackageInfo): String? {
+    val sigBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      val si = info.signingInfo
+      val fromSigningInfo = when {
+        si == null -> null
+        si.hasMultipleSigners() -> si.apkContentsSigners?.firstOrNull()?.toByteArray()
+        else -> si.signingCertificateHistory?.firstOrNull()?.toByteArray()
+      }
+      fromSigningInfo ?: info.signatures?.firstOrNull()?.toByteArray()
+    } else {
+      info.signatures?.firstOrNull()?.toByteArray()
+    } ?: return null
+
+    val digest = MessageDigest.getInstance("SHA-256").digest(sigBytes)
+    return digest.toHex()
   }
 
   private fun loadOrCreateWrappedSeedHex(context: Context, legacySeedHex: String?): String {

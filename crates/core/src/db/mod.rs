@@ -64,6 +64,33 @@ impl Database {
         Ok(())
     }
 
+    /// Persists an authorized OTA APK blob grant for a trusted peer so pulls survive
+    /// sender restarts and >24h delays.
+    pub async fn grant_update_blob(&self, peer_id: &str, blake3_hash: &str) -> Result<()> {
+        let key = format!("update_grant:{peer_id}:{blake3_hash}");
+        self.set_setting(&key, "1").await
+    }
+
+    /// Returns `true` if `peer_id` is still trusted and has a persisted update grant for `blake3_hash`.
+    pub async fn is_update_blob_authorized_for_peer(
+        &self,
+        peer_id: &str,
+        blake3_hash: &str,
+    ) -> Result<bool> {
+        let key = format!("update_grant:{peer_id}:{blake3_hash}");
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM settings s
+             JOIN peers p ON p.node_id = ?
+             WHERE s.key = ? AND p.trusted = 1
+             LIMIT 1",
+        )
+        .bind(peer_id)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
     /// Returns the next monotonic sequence number for messages sent by `sender_id`.
     pub async fn next_seq(&self, sender_id: &str) -> Result<u64> {
         let row: (i64,) = sqlx::query_as(
@@ -149,5 +176,24 @@ mod tests {
             .unwrap();
         assert_eq!(att_count, 0);
         assert_eq!(db.search_messages("youtu", 10).await.unwrap().len(), 0);
+
+        // Persisted update grants require peer trust.
+        assert!(!db
+            .is_update_blob_authorized_for_peer("peer-u", "hash-u")
+            .await
+            .unwrap());
+        db.upsert_paired_peer("peer-u", "Phone", "android", &[])
+            .await
+            .unwrap();
+        db.grant_update_blob("peer-u", "hash-u").await.unwrap();
+        assert!(db
+            .is_update_blob_authorized_for_peer("peer-u", "hash-u")
+            .await
+            .unwrap());
+        db.unpair_peer("peer-u").await.unwrap();
+        assert!(!db
+            .is_update_blob_authorized_for_peer("peer-u", "hash-u")
+            .await
+            .unwrap());
     }
 }

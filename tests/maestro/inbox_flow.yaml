@@ -1,0 +1,26 @@
+appId: dev.localinbox.app
+---
+- launchApp:
+    clearState: false
+- assertVisible: "Super Send — Test UI"
+- assertVisible: "Messages \\(Sent & Received\\)"
+- tapOn:
+    text: "Type a message, link, or note..."
+- inputText: "Maestro auto test note"
+- hideKeyboard
+- tapOn: "Send Text / Link"
+- extendedWaitUntil:
+    visible: "You · text · delivered.*"
+    timeout: 10000
+- assertNotVisible: "No messages yet for this device."
+- tapOn:
+    text: "Search messages, links, filenames..."
+- inputText: "Maestro"
+- hideKeyboard
+- tapOn: "Search"
+- extendedWaitUntil:
+    visible: "You · text · delivered.*"
+    timeout: 10000
+- takeScreenshot: "03_inbox_search"
+- tapOn: "Clear"
+- assertVisible: "Received / Shared Files"

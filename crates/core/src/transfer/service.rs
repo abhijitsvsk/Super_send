@@ -36,6 +36,12 @@ use std::time::Instant;
 use tokio::sync::broadcast;
 use ulid::Ulid;
 
+pub const MAX_UPDATE_APK_BYTES: u64 = 250 * 1024 * 1024;
+
+pub fn is_supported_update_abi(abi: &str) -> bool {
+    matches!(abi, "arm64-v8a" | "universal")
+}
+
 fn sanitize_kind(raw: &str) -> String {
     match raw {
         "text" | "url" | "code" | "file" | "image" | "video" | "archive" => raw.to_string(),
@@ -666,6 +672,246 @@ impl InboxService {
         .await
     }
 
+    /// Offers a signed Android APK update directly to an already-paired peer over `SYNC_ALPN`.
+    /// Imports with `ImportMode::Copy` so rebuilding the APK at the same path cannot corrupt
+    /// an in-flight offer, and persists the blob read grant in SQLite so restarts/delays work.
+    pub async fn offer_android_update(
+        &self,
+        peer_id: &str,
+        apk_path: &Path,
+        version_name: &str,
+        version_code: i32,
+        abi: &str,
+    ) -> Result<String> {
+        if version_code <= 0 {
+            return Err(InboxError::Transfer("version_code must be > 0".into()));
+        }
+        if !is_supported_update_abi(abi) {
+            return Err(InboxError::Transfer(format!("unsupported update abi: {abi}")));
+        }
+        let meta = fs::metadata(apk_path)?;
+        if !meta.is_file() {
+            return Err(InboxError::InvalidPath(format!(
+                "not a regular file: {}",
+                apk_path.display()
+            )));
+        }
+        let size_bytes = meta.len();
+        if size_bytes == 0 || size_bytes > MAX_UPDATE_APK_BYTES {
+            return Err(InboxError::Transfer(format!(
+                "invalid update APK size: {size_bytes}"
+            )));
+        }
+        let raw_name = apk_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| InboxError::InvalidPath("invalid UTF-8 APK filename".into()))?;
+        let file_name = sanitize_file_name(raw_name)?;
+
+        let remote_id = EndpointId::from_str(peer_id)
+            .map_err(|e| InboxError::InvalidPath(format!("invalid peer id: {e}")))?;
+        let peer = self
+            .inner
+            .db
+            .get_peer(peer_id)
+            .await?
+            .ok_or_else(|| InboxError::NotFound(format!("peer {peer_id}")))?;
+        if !peer.trusted {
+            return Err(InboxError::UntrustedPeer(peer_id.to_string()));
+        }
+
+        let abs_path = fs::canonicalize(apk_path)?;
+        let add_tag = self
+            .inner
+            .store
+            .blobs()
+            .add_path_with_opts(AddPathOptions {
+                path: abs_path,
+                format: BlobFormat::Raw,
+                mode: ImportMode::Copy,
+            })
+            .await
+            .map_err(|e| InboxError::Transfer(format!("add update APK failed: {e}")))?;
+        let hash = add_tag.hash;
+        let hash_hex = hash.to_string();
+
+        self.inner.db.grant_update_blob(peer_id, &hash_hex).await?;
+        self.inner.blob_access.authorize_peer(remote_id, hash);
+
+        let addr = self.build_endpoint_addr(&peer)?;
+        let conn = self
+            .inner
+            .endpoint
+            .connect(addr, SYNC_ALPN)
+            .await
+            .map_err(|e| InboxError::Network(format!("update offer connect failed: {e}")))?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| InboxError::Network(e.to_string()))?;
+
+        write_frame(
+            &mut send,
+            &SyncFrame::UpdateOffer {
+                version_name: version_name.to_string(),
+                version_code,
+                size_bytes,
+                blake3_hash: hash_hex.clone(),
+                abi: abi.to_string(),
+                file_name,
+            },
+        )
+        .await?;
+        send.finish().map_err(|e| InboxError::Network(e.to_string()))?;
+
+        match read_frame(&mut recv).await? {
+            Some(SyncFrame::UpdateAck { accepted: true, .. }) => Ok(hash_hex),
+            Some(SyncFrame::UpdateAck {
+                accepted: false,
+                reason,
+            }) => Err(InboxError::Transfer(
+                reason.unwrap_or_else(|| "peer rejected update offer".into()),
+            )),
+            Some(SyncFrame::Error { reason }) => Err(InboxError::Transfer(reason)),
+            other => Err(InboxError::Transfer(format!(
+                "unexpected update ack: {other:?}"
+            ))),
+        }
+    }
+
+    /// Downloads a BLAKE3-verified update APK straight into `updates_dir/supersend-update.apk`.
+    /// Kept independent of the `transfers` table FK constraint (`attachments(id)`).
+    pub async fn download_update_apk(
+        &self,
+        peer_id: &str,
+        blake3_hash: &str,
+        updates_dir: &Path,
+    ) -> Result<PathBuf> {
+        let peer = self
+            .inner
+            .db
+            .get_peer(peer_id)
+            .await?
+            .ok_or_else(|| InboxError::NotFound(format!("peer {peer_id}")))?;
+        if !peer.trusted {
+            return Err(InboxError::UntrustedPeer(peer_id.to_string()));
+        }
+        let remote_id =
+            EndpointId::from_str(&peer.node_id).map_err(|e| InboxError::Network(e.to_string()))?;
+        let hash = Hash::from_str(blake3_hash)
+            .map_err(|e| InboxError::Transfer(format!("invalid BLAKE3 hash: {e}")))?;
+
+        fs::create_dir_all(updates_dir)?;
+        let dest = updates_dir.join("supersend-update.apk");
+        if dest.exists() {
+            let _ = fs::remove_file(&dest);
+        }
+        let abs_dest = if dest.is_absolute() {
+            dest
+        } else {
+            std::env::current_dir()?.join(dest)
+        };
+
+        let transfer_id = Ulid::new().to_string();
+        let started = Instant::now();
+        let mut sampler = ProgressSampler::new();
+        let active_guard = ActiveTransferGuard::new(
+            self.inner.events.clone(),
+            self.inner.active_transfer_count.clone(),
+            transfer_id.clone(),
+            format!("update:{blake3_hash}"),
+            "receive",
+            "downloading_update",
+            0,
+        );
+
+        let stream_res = async {
+            let mut dl = self
+                .inner
+                .store
+                .downloader(&self.inner.endpoint)
+                .download(hash, [remote_id])
+                .stream()
+                .await
+                .map_err(|e| InboxError::Transfer(format!("update download start failed: {e}")))?;
+            while let Some(item) = dl.next().await {
+                match item {
+                    DownloadProgressItem::Progress(bytes_done) => {
+                        if let Some(speed_bps) = sampler.sample(bytes_done, false) {
+                            let _ = self.inner.events.send(InboxEvent::TransferProgress {
+                                transfer_id: transfer_id.clone(),
+                                attachment_id: format!("update:{blake3_hash}"),
+                                direction: "receive".into(),
+                                phase: "downloading_update".into(),
+                                bytes_done,
+                                total_bytes: 0,
+                                speed_bps,
+                            });
+                        }
+                    }
+                    DownloadProgressItem::Error(err) => {
+                        return Err(InboxError::Transfer(format!(
+                            "update download stream error: {err:#}"
+                        )));
+                    }
+                    DownloadProgressItem::DownloadError => {
+                        return Err(InboxError::Transfer(
+                            "update download failed (DownloadError)".into(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = stream_res {
+            let _ = fs::remove_file(&abs_dest);
+            active_guard.fail(err.to_string());
+            return Err(err);
+        }
+
+        if let Err(e) = self
+            .inner
+            .store
+            .blobs()
+            .export_with_opts(ExportOptions {
+                hash,
+                target: abs_dest.clone(),
+                mode: ExportMode::Copy,
+            })
+            .finish()
+            .await
+        {
+            let _ = fs::remove_file(&abs_dest);
+            let msg = format!("update APK export failed: {e:?}");
+            active_guard.fail(msg.clone());
+            return Err(InboxError::Transfer(msg));
+        }
+
+        let size = fs::metadata(&abs_dest).map(|m| m.len()).unwrap_or(0);
+        if size == 0 || size > MAX_UPDATE_APK_BYTES {
+            let _ = fs::remove_file(&abs_dest);
+            let msg = format!("downloaded update APK has invalid size: {size}");
+            active_guard.fail(msg.clone());
+            return Err(InboxError::Transfer(msg));
+        }
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let avg_mbps = sampler.avg_mbps(size);
+        active_guard.complete();
+        let _ = self.inner.events.send(InboxEvent::TransferCompleted {
+            transfer_id,
+            attachment_id: format!("update:{blake3_hash}"),
+            local_path: abs_dest.to_string_lossy().to_string(),
+            bytes_total: size,
+            elapsed_ms,
+            avg_mbps,
+        });
+        Ok(abs_dest)
+    }
+
     fn build_endpoint_addr(&self, peer: &PeerRecord) -> Result<EndpointAddr> {
         let id = EndpointId::from_str(&peer.node_id)
             .map_err(|e| InboxError::Network(e.to_string()))?;
@@ -959,6 +1205,90 @@ impl ProtocolHandler for SyncProtocolHandler {
                 send.finish().map_err(AcceptError::from_err)?;
                 let _ = send.stopped().await;
             }
+            SyncFrame::UpdateOffer {
+                version_name,
+                version_code,
+                size_bytes,
+                blake3_hash,
+                abi,
+                file_name,
+            } => {
+                if !self
+                    .db
+                    .is_peer_trusted(&peer_str)
+                    .await
+                    .map_err(AcceptError::from_err)?
+                {
+                    let _ = write_frame(
+                        &mut send,
+                        &SyncFrame::UpdateAck {
+                            accepted: false,
+                            reason: Some("untrusted peer".into()),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = send.stopped().await;
+                    return Ok(());
+                }
+
+                let safe_name = match sanitize_file_name(&file_name) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = write_frame(
+                            &mut send,
+                            &SyncFrame::UpdateAck {
+                                accepted: false,
+                                reason: Some(format!("invalid APK name: {e}")),
+                            },
+                        )
+                        .await;
+                        let _ = send.finish();
+                        let _ = send.stopped().await;
+                        return Ok(());
+                    }
+                };
+                if version_code <= 0
+                    || size_bytes == 0
+                    || size_bytes > MAX_UPDATE_APK_BYTES
+                    || !is_supported_update_abi(&abi)
+                    || Hash::from_str(&blake3_hash).is_err()
+                {
+                    let _ = write_frame(
+                        &mut send,
+                        &SyncFrame::UpdateAck {
+                            accepted: false,
+                            reason: Some("invalid update offer metadata".into()),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = send.stopped().await;
+                    return Ok(());
+                }
+
+                let _ = self.events.send(InboxEvent::UpdateAvailable {
+                    peer_id: peer_str,
+                    version_name,
+                    version_code,
+                    size_bytes,
+                    blake3_hash,
+                    abi,
+                    file_name: safe_name,
+                });
+
+                write_frame(
+                    &mut send,
+                    &SyncFrame::UpdateAck {
+                        accepted: true,
+                        reason: None,
+                    },
+                )
+                .await
+                .map_err(AcceptError::from_err)?;
+                send.finish().map_err(AcceptError::from_err)?;
+                let _ = send.stopped().await;
+            }
             _ => {
                 let _ = self.store.blobs();
                 let _ = send.finish();
@@ -1089,11 +1419,17 @@ impl ProtocolHandler for AuthorizedBlobsHandler {
                     let hash_str = get_req.hash.to_string();
                     let mut authorized = self.blob_access.is_authorized(&remote_id, &get_req.hash);
                     if !authorized {
+                        let peer_str = remote_id.to_string();
                         if self
                             .db
-                            .is_attachment_authorized_for_peer(&remote_id.to_string(), &hash_str)
+                            .is_attachment_authorized_for_peer(&peer_str, &hash_str)
                             .await
                             .unwrap_or(false)
+                            || self
+                                .db
+                                .is_update_blob_authorized_for_peer(&peer_str, &hash_str)
+                                .await
+                                .unwrap_or(false)
                         {
                             self.blob_access.authorize_peer(remote_id, get_req.hash);
                             authorized = true;
@@ -1426,6 +1762,43 @@ mod tests {
             )
             .await
             .unwrap());
+
+        // 6. OTA update offer persists grant and downloads cleanly into cache updates dir.
+        let fake_apk_bytes = vec![0xA5u8; 128 * 1024];
+        let fake_apk = tmp.path().join("supersend-1002.apk");
+        fs::write(&fake_apk, &fake_apk_bytes).unwrap();
+        let expected_apk_hash = blake3::hash(&fake_apk_bytes).to_hex().to_string();
+
+        let offered_hash = sender
+            .offer_android_update(&peer.node_id, &fake_apk, "0.1.1", 1002, "arm64-v8a")
+            .await
+            .unwrap();
+        assert_eq!(offered_hash, expected_apk_hash);
+
+        let offered_ev = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    InboxEvent::UpdateAvailable {
+                        version_code,
+                        blake3_hash,
+                        ..
+                    } => return (version_code, blake3_hash),
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("receiver did not emit UpdateAvailable");
+        assert_eq!(offered_ev, (1002, expected_apk_hash.clone()));
+
+        // Simulate sender clearing in-memory grant cache — SQLite update grant must still authorize!
+        sender.inner.blob_access.revoke_peer(&receiver.node_id());
+        let updates_dir = tmp.path().join("updates");
+        let downloaded_apk = receiver
+            .download_update_apk(&sender.node_id().to_string(), &expected_apk_hash, &updates_dir)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&downloaded_apk).unwrap(), fake_apk_bytes);
 
         sender.shutdown().await.unwrap();
         receiver.shutdown().await.unwrap();

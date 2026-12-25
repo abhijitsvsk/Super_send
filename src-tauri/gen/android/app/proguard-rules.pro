@@ -33,4 +33,6 @@
 -keep class dev.localinbox.app.LocalInboxPlugin { *; }
 -keep class dev.localinbox.app.IdentityKeyArgs { *; }
 -keep class dev.localinbox.app.TransferStateArgs { *; }
+-keep class dev.localinbox.app.InstallApkArgs { *; }
 -keep class dev.localinbox.app.TransferForegroundService { *; }
+-keep class dev.localinbox.app.UpdateInstallReceiver { *; }
