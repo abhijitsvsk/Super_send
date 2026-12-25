@@ -354,7 +354,7 @@ export const mockApi = {
   },
   getAppVersion: async (): Promise<AppVersionInfo> => ({
     versionName: "1.0.0",
-    versionCode: 1009,
+    versionCode: 1010,
     abi: "x86_64",
     certSha256: "preview",
     updatesDir: null,
