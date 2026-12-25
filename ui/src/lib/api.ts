@@ -62,6 +62,7 @@ const tauriApi = {
   getPeerSummaries: () => invoke<PeerChatSummary[]>("get_peer_summaries"),
   stagePastedImage: (bytes: number[], mimeType: string) =>
     invoke<string>("stage_pasted_image", { bytes, mimeType }),
+  readClipboardFiles: () => invoke<string[]>("read_clipboard_files"),
   getBatteryStatus: () => invoke<BatteryStatus>("get_battery_status"),
   getChargingSync: () => invoke<boolean>("get_charging_sync"),
   setChargingSync: (enabled: boolean) => invoke<boolean>("set_charging_sync", { enabled }),

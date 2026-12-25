@@ -331,6 +331,7 @@ export const mockApi = {
   clearPreviewCache: async () => 3_145_728,
   getPeerSummaries: async () => [],
   stagePastedImage: async () => "C:/Temp/paste-preview.png",
+  readClipboardFiles: async () => [] as string[],
   getBatteryStatus: async () => ({
     powerSaveMode: true,
     ignoringOptimizations: false,

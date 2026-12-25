@@ -33,23 +33,67 @@
     }
   }
 
+  let lastPasteAt = 0;
+
+  async function tryPasteFilesFromOs(): Promise<boolean> {
+    if (Date.now() - lastPasteAt < 400) return false;
+    const paths = await api.readClipboardFiles().catch(() => []);
+    if (paths.length === 0) return false;
+    lastPasteAt = Date.now();
+    const caption = text.trim();
+    text = "";
+    if (textarea) textarea.style.height = "auto";
+    await store.sendFilePaths(paths, caption);
+    return true;
+  }
+
+  function onWindowKeyDown(e: KeyboardEvent) {
+    if (store.isAndroid) return;
+    if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "v") return;
+    if (store.onboardingOpen || store.pairingOpen || store.settingsOpen || store.profilePeerId) return;
+    const active = document.activeElement;
+    if (active && active !== textarea && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+      return;
+    }
+    void tryPasteFilesFromOs();
+  }
+
   async function onPaste(e: ClipboardEvent) {
-    if (store.isAndroid || !e.clipboardData) return;
-    const items = Array.from(e.clipboardData.items);
+    if (store.isAndroid) return;
+    if (store.onboardingOpen || store.pairingOpen || store.settingsOpen || store.profilePeerId) return;
+    const active = document.activeElement;
+    if (active && active !== textarea && (active.tagName === "INPUT" || active.tagName === "TEXTAREA")) {
+      return;
+    }
+
+    // 1. Check clipboard for copied screenshot/image bytes first.
+    const items = e.clipboardData ? Array.from(e.clipboardData.items) : [];
     const imgItem = items.find((it) => it.kind === "file" && it.type.startsWith("image/"));
-    if (!imgItem) return;
-    const file = imgItem.getAsFile();
-    if (!file) return;
-    e.preventDefault();
-    try {
-      const buf = await file.arrayBuffer();
-      const stagedPath = await api.stagePastedImage(Array.from(new Uint8Array(buf)), file.type || "image/png");
-      const caption = text.trim();
-      text = "";
-      if (textarea) textarea.style.height = "auto";
-      await store.sendFilePaths([stagedPath], caption);
-    } catch (err) {
-      store.toast(`Paste image failed: ${String(err)}`, "error");
+    if (imgItem) {
+      const file = imgItem.getAsFile();
+      if (file) {
+        e.preventDefault();
+        lastPasteAt = Date.now();
+        try {
+          const buf = await file.arrayBuffer();
+          const stagedPath = await api.stagePastedImage(Array.from(new Uint8Array(buf)), file.type || "image/png");
+          const caption = text.trim();
+          text = "";
+          if (textarea) textarea.style.height = "auto";
+          await store.sendFilePaths([stagedPath], caption);
+        } catch (err) {
+          store.toast(`Paste image failed: ${String(err)}`, "error");
+        }
+        return;
+      }
+    }
+
+    // 2. Check native OS clipboard for files copied from Windows File Explorer (CF_HDROP).
+    const plainText = e.clipboardData?.getData("text/plain") ?? "";
+    if (!plainText) {
+      if (await tryPasteFilesFromOs()) {
+        e.preventDefault();
+      }
     }
   }
 
@@ -66,6 +110,8 @@
     }
   }
 </script>
+
+<svelte:window onpaste={onPaste} onkeydown={onWindowKeyDown} />
 
 <div class="composer-wrap">
   {#if store.pendingShares.length > 0}
@@ -141,7 +187,6 @@
       bind:value={text}
       oninput={autoSize}
       onkeydown={onKeyDown}
-      onpaste={onPaste}
       rows="1"
       placeholder={`Message ${store.activeTitle} or drop files…`}
       aria-label="Message input"

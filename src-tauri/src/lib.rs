@@ -544,6 +544,27 @@ async fn stage_pasted_image(
 }
 
 #[tauri::command]
+async fn read_clipboard_files() -> Result<Vec<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let paths = tokio::task::spawn_blocking(|| {
+            clipboard_win::get_clipboard::<Vec<String>, _>(clipboard_win::formats::FileList)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| Path::new(p).is_file())
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        return Ok(paths);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(vec![])
+    }
+}
+
+#[tauri::command]
 async fn get_battery_status(app: tauri::AppHandle) -> Result<BatteryStatus, String> {
     #[cfg(target_os = "android")]
     {
@@ -1649,6 +1670,7 @@ pub fn run() {
             clear_preview_cache,
             get_peer_summaries,
             stage_pasted_image,
+            read_clipboard_files,
             get_battery_status,
             get_charging_sync,
             set_charging_sync,
