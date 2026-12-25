@@ -12,6 +12,7 @@ chrono.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 iroh.workspace = true
 iroh-blobs.workspace = true
 iroh-mdns-address-lookup.workspace = true

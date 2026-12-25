@@ -319,6 +319,26 @@ export const mockApi = {
   setPeerAddr: async () => {},
   downloadAttachment: async (_peerId: string, att: AttachmentRecord) =>
     `C:/Downloads/SuperSend/${att.file_name}`,
+  previewAttachment: async (_peerId: string, att: AttachmentRecord) =>
+    `C:/Cache/preview_cache/${att.file_name}`,
+  cancelTransfer: async () => true,
+  getAutoAcceptPolicy: async () => "off" as const,
+  setAutoAcceptPolicy: async (policy: "off" | "10mb" | "50mb" | "always") => policy,
+  getStorageStats: async () => ({
+    blobs_bytes: 24_117_248,
+    preview_cache_bytes: 3_145_728,
+  }),
+  clearPreviewCache: async () => 3_145_728,
+  getPeerSummaries: async () => [],
+  stagePastedImage: async () => "C:/Temp/paste-preview.png",
+  getBatteryStatus: async () => ({
+    powerSaveMode: true,
+    ignoringOptimizations: false,
+    isCharging: false,
+  }),
+  getChargingSync: async () => false,
+  setChargingSync: async (enabled: boolean) => enabled,
+  takePendingOpenPeer: async () => null,
   takePendingShares: async (): Promise<SharedItem[]> => [],
   stageContentUri: async (uri: string): Promise<SharedItem> => ({
     kind: "file",
@@ -333,7 +353,7 @@ export const mockApi = {
   },
   getAppVersion: async (): Promise<AppVersionInfo> => ({
     versionName: "1.0.0",
-    versionCode: 1008,
+    versionCode: 1009,
     abi: "x86_64",
     certSha256: "preview",
     updatesDir: null,
@@ -401,6 +421,8 @@ export const mockApi = {
   getTempCacheSize: async () => 12_582_912,
   clearTempCache: async () => 12_582_912,
   openBatterySettings: async () => {},
+  getAndroidBackgroundListen: async () => false,
+  setAndroidBackgroundListen: async (enabled: boolean) => enabled,
   getDesktopPrefs: async () => ({
     minimize_to_tray: true,
     desktop_notifications: true,
@@ -438,4 +460,5 @@ export const mockApi = {
   },
   pasteText: async () => (await navigator.clipboard?.readText().catch(() => "")) ?? "",
   filePreviewUrl: () => null,
+  thumbDataUrl: () => null,
 };

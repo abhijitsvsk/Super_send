@@ -75,6 +75,9 @@
     {:else}
       {#each store.peers as peer (peer.node_id)}
         {@const online = Boolean(store.onlineMap[peer.node_id])}
+        {@const unread = store.unreadByPeer[peer.node_id] ?? 0}
+        {@const summary = store.summariesByPeer[peer.node_id]}
+        {@const needsRepair = Boolean(store.repairNeededByPeer[peer.node_id])}
         <button
           type="button"
           class="chat-row"
@@ -97,13 +100,26 @@
               <div class="row-top">
                 <span class="row-name">{peer.display_name}</span>
                 <span class="row-meta tabular">
-                  {online ? "Online" : formatRelativeTime(peer.last_seen_at)}
+                  {#if needsRepair}
+                    <span class="repair-pill">Re-pair</span>
+                  {:else}
+                    {online ? "Online" : formatRelativeTime(peer.last_seen_at)}
+                  {/if}
                 </span>
               </div>
-              <div class="row-sub">
-                {platformLabel(peer.device_kind)}
-                {#if peer.last_addrs[0]}
-                  · {peer.last_addrs[0].split(":")[0]}
+              <div class="row-sub-row">
+                <span class="row-sub">
+                  {#if summary}
+                    {summary.last_body || summary.last_file_name || summary.last_kind}
+                  {:else}
+                    {platformLabel(peer.device_kind)}
+                    {#if peer.last_addrs[0]}
+                      · {peer.last_addrs[0].split(":")[0]}
+                    {/if}
+                  {/if}
+                </span>
+                {#if unread > 0}
+                  <span class="unread-badge tabular">{unread > 99 ? "99+" : unread}</span>
                 {/if}
               </div>
             </div>
@@ -391,13 +407,42 @@
     flex-shrink: 0;
   }
 
+  .row-sub-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-top: 1px;
+  }
+
   .row-sub {
     font-size: 12px;
     color: var(--ink-muted);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    margin-top: 1px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .unread-badge {
+    min-width: 19px;
+    height: 19px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-size: 11px;
+    font-weight: 700;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .repair-pill {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--status-error);
   }
 
   .empty-peers {

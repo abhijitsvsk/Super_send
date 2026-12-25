@@ -38,8 +38,17 @@ pub struct AppVersionInfo {
     pub updates_dir: Option<String>,
 }
 
+#[cfg(not(target_os = "android"))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatteryStatus {
+    pub power_save_mode: bool,
+    pub ignoring_optimizations: bool,
+    pub is_charging: bool,
+}
+
 #[cfg(target_os = "android")]
-pub use android_bridge::{AppVersionInfo, SharedItem};
+pub use android_bridge::{AppVersionInfo, BatteryStatus, SharedItem};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingUpdateOffer {
@@ -160,7 +169,11 @@ async fn verify_allowed_local_path(svc: &InboxService, raw_path: &str) -> Result
         return Ok(PathBuf::from(raw_path));
     }
     let target = std::fs::canonicalize(raw_path).map_err(|e| format!("file not found: {e}"))?;
-    let mut allowed_roots = vec![svc.download_dir(), svc.default_download_dir()];
+    let mut allowed_roots = vec![
+        svc.download_dir(),
+        svc.default_download_dir(),
+        svc.config().preview_cache_dir(),
+    ];
     if let Ok(dirs) = svc.db().list_attachment_dirs().await {
         allowed_roots.extend(dirs.into_iter().map(PathBuf::from));
     }
@@ -436,6 +449,171 @@ async fn download_attachment(
         .await
         .map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn preview_attachment(
+    state: State<'_, AppState>,
+    peer_id: String,
+    attachment: local_inbox_core::db::messages::AttachmentRecord,
+) -> Result<String, String> {
+    let svc = require_service(&state).await?;
+    let path = svc
+        .preview_attachment(&peer_id, &attachment)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn cancel_transfer(
+    state: State<'_, AppState>,
+    attachment_id: String,
+) -> Result<bool, String> {
+    let svc = require_service(&state).await?;
+    Ok(svc.cancel_transfer(&attachment_id))
+}
+
+#[tauri::command]
+async fn get_auto_accept_policy(state: State<'_, AppState>) -> Result<String, String> {
+    let svc = require_service(&state).await?;
+    Ok(svc.auto_accept_policy())
+}
+
+#[tauri::command]
+async fn set_auto_accept_policy(
+    state: State<'_, AppState>,
+    policy: String,
+) -> Result<String, String> {
+    let svc = require_service(&state).await?;
+    svc.set_auto_accept_policy(&policy)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_storage_stats(
+    state: State<'_, AppState>,
+) -> Result<local_inbox_core::transfer::service::StorageStats, String> {
+    let svc = require_service(&state).await?;
+    Ok(svc.storage_stats())
+}
+
+#[tauri::command]
+async fn clear_preview_cache(state: State<'_, AppState>) -> Result<u64, String> {
+    let svc = require_service(&state).await?;
+    Ok(svc.clear_preview_cache())
+}
+
+#[tauri::command]
+async fn get_peer_summaries(
+    state: State<'_, AppState>,
+) -> Result<Vec<local_inbox_core::db::messages::PeerChatSummary>, String> {
+    let svc = require_service(&state).await?;
+    svc.db()
+        .get_peer_summaries()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn stage_pasted_image(
+    state: State<'_, AppState>,
+    bytes: Vec<u8>,
+    mime_type: String,
+) -> Result<String, String> {
+    let svc = require_service(&state).await?;
+    if bytes.is_empty() || bytes.len() > 25 * 1024 * 1024 {
+        return Err("Pasted image size is invalid".to_string());
+    }
+    let ext = match mime_type.as_str() {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    let dir = svc.config().data_dir.join("pasted_tmp");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("paste-{stamp}.{ext}"));
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn get_battery_status(app: tauri::AppHandle) -> Result<BatteryStatus, String> {
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        return bridge.get_battery_status().await;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(BatteryStatus {
+            power_save_mode: false,
+            ignoring_optimizations: true,
+            is_charging: false,
+        })
+    }
+}
+
+#[tauri::command]
+async fn get_charging_sync(state: State<'_, AppState>) -> Result<bool, String> {
+    let svc = require_service(&state).await?;
+    let val = svc
+        .db()
+        .get_setting("android_charging_sync")
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(val.as_deref() == Some("1"))
+}
+
+#[tauri::command]
+async fn set_charging_sync(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let svc = require_service(&state).await?;
+    svc.db()
+        .set_setting("android_charging_sync", if enabled { "1" } else { "0" })
+        .await
+        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        bridge.schedule_charging_sync(enabled).await?;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+    Ok(enabled)
+}
+
+#[tauri::command]
+async fn take_pending_open_peer(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        return bridge.take_pending_open_peer().await;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(None)
+    }
 }
 
 #[tauri::command]
@@ -784,6 +962,41 @@ async fn open_battery_settings(app: tauri::AppHandle) -> Result<(), String> {
         let _ = app;
         Ok(())
     }
+}
+
+#[tauri::command]
+async fn get_android_background_listen(state: State<'_, AppState>) -> Result<bool, String> {
+    let svc = require_service(&state).await?;
+    let val = svc
+        .db()
+        .get_setting("android_background_listen")
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(val.as_deref() == Some("1"))
+}
+
+#[tauri::command]
+async fn set_android_background_listen(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let svc = require_service(&state).await?;
+    svc.db()
+        .set_setting("android_background_listen", if enabled { "1" } else { "0" })
+        .await
+        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "android")]
+    {
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        bridge.set_background_listen(enabled).await?;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+    Ok(enabled)
 }
 
 #[tauri::command]
@@ -1139,6 +1352,9 @@ pub fn run() {
                 let _ = handle
                     .asset_protocol_scope()
                     .allow_directory(&service.default_download_dir(), true);
+                let _ = handle
+                    .asset_protocol_scope()
+                    .allow_directory(&service.config().preview_cache_dir(), true);
                 if let Ok(old_dirs) = service.db().list_attachment_dirs().await {
                     for d in old_dirs {
                         let _ = handle.asset_protocol_scope().allow_directory(Path::new(&d), true);
@@ -1157,13 +1373,23 @@ pub fn run() {
                         .store(v != "0", Ordering::SeqCst);
                 }
 
-                // Register Android SAF export hook for Option B custom folder picker.
+                // Register Android SAF export hook & restore opt-in background listener.
                 #[cfg(target_os = "android")]
                 {
                     let hook_bridge = handle
                         .state::<android_bridge::AndroidBridge<tauri::Wry>>()
                         .inner()
                         .clone();
+                    if let Ok(Some(v)) = service.db().get_setting("android_background_listen").await {
+                        if v == "1" {
+                            let _ = hook_bridge.set_background_listen(true).await;
+                        }
+                    }
+                    if let Ok(Some(v)) = service.db().get_setting("android_charging_sync").await {
+                        if v == "1" {
+                            let _ = hook_bridge.schedule_charging_sync(true).await;
+                        }
+                    }
                     let hook_handle = handle.clone();
                     service.set_saf_export_hook(Arc::new(move |temp_path, file_name, mime_type, tree_uri| {
                         let b = hook_bridge.clone();
@@ -1255,6 +1481,62 @@ pub fn run() {
                                 if (count > 0) != (last_fgs_count > 0) || count != last_fgs_count {
                                     last_fgs_count = count;
                                     sync_fgs(android_bridge.clone(), count, label).await;
+                                }
+                                match &ev {
+                                    InboxEvent::MessageReceived {
+                                        message_id,
+                                        peer_id,
+                                        kind,
+                                    } => {
+                                        let sender = active_service
+                                            .db()
+                                            .get_peer(peer_id)
+                                            .await
+                                            .ok()
+                                            .flatten()
+                                            .map(|p| p.display_name)
+                                            .unwrap_or_else(|| "Paired device".to_string());
+                                        let snippet = if kind == "text" || kind == "url" || kind == "code" {
+                                            active_service
+                                                .db()
+                                                .list_messages(peer_id, None, 30)
+                                                .await
+                                                .ok()
+                                                .and_then(|msgs| {
+                                                    msgs.into_iter().find(|m| &m.id == message_id)
+                                                })
+                                                .map(|m| m.body.trim().chars().take(120).collect::<String>())
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or_else(|| "New encrypted message".to_string())
+                                        } else {
+                                            "Incoming file received".to_string()
+                                        };
+                                        let _ = android_bridge
+                                            .show_incoming_notification(
+                                                &sender,
+                                                &snippet,
+                                                Some(peer_id.as_str()),
+                                            )
+                                            .await;
+                                    }
+                                    InboxEvent::TransferCompleted {
+                                        local_path,
+                                        avg_mbps,
+                                        ..
+                                    } if !local_path.is_empty() => {
+                                        let name = Path::new(local_path)
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| "file".to_string());
+                                        let _ = android_bridge
+                                            .show_incoming_notification(
+                                                "Super Send · File Saved",
+                                                &format!("{name} ({avg_mbps:.1} Mbps)"),
+                                                None,
+                                            )
+                                            .await;
+                                    }
+                                    _ => {}
                                 }
                             }
                             #[cfg(not(target_os = "android"))]
@@ -1359,6 +1641,18 @@ pub fn run() {
             sync_peer,
             set_peer_addr,
             download_attachment,
+            preview_attachment,
+            cancel_transfer,
+            get_auto_accept_policy,
+            set_auto_accept_policy,
+            get_storage_stats,
+            clear_preview_cache,
+            get_peer_summaries,
+            stage_pasted_image,
+            get_battery_status,
+            get_charging_sync,
+            set_charging_sync,
+            take_pending_open_peer,
             take_pending_shares,
             stage_content_uri,
             list_pending_update,
@@ -1378,6 +1672,8 @@ pub fn run() {
             get_temp_cache_size,
             clear_temp_cache,
             open_battery_settings,
+            get_android_background_listen,
+            set_android_background_listen,
             get_desktop_prefs,
             set_desktop_prefs,
             get_onboarding_done,

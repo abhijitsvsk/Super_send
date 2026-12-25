@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
   import { store } from "../lib/store.svelte";
+  import { api } from "../lib/api";
   import { deviceInitials, formatRelativeTime, platformLabel } from "../lib/format";
 
   const peer = $derived(store.activePeer);
@@ -21,10 +22,14 @@
   async function syncNow() {
     if (!peer) return;
     try {
+      await api.pokeDiscovery().catch(() => {});
+      await api.syncPeer(peer.node_id);
+      await store.loadMessages();
       await store.refreshPeerStatuses();
       store.toast(`Synced with ${peer.display_name}`, "success", 2000);
-    } catch (e) {
-      store.toast(`Sync failed: ${String(e)}`, "error");
+    } catch {
+      await store.refreshPeerStatuses();
+      store.toast(`${peer.display_name} is offline — queued items will send automatically`, "info", 3200);
     }
   }
 </script>

@@ -114,6 +114,8 @@ export type InboxEvent =
       avg_mbps: number;
     }
   | { event: "transfer_failed"; transfer_id: string; error: string }
+  | { event: "transfer_cancelled"; transfer_id: string; attachment_id: string }
+  | { event: "peer_downloaded_file"; peer_id: string; blake3_hash: string }
   | ({ event: "update_available" } & PendingUpdateOffer);
 
 export interface ToastItem {
@@ -146,4 +148,25 @@ export interface ExportChatResult {
   cancelled: boolean;
   count: number;
   path: string | null;
+}
+
+export type AutoAcceptPolicy = "off" | "10mb" | "50mb" | "always";
+
+export interface StorageStats {
+  blobs_bytes: number;
+  preview_cache_bytes: number;
+}
+
+export interface BatteryStatus {
+  powerSaveMode: boolean;
+  ignoringOptimizations: boolean;
+  isCharging: boolean;
+}
+
+export interface PeerChatSummary {
+  peer_id: string;
+  last_body: string;
+  last_kind: string;
+  last_file_name: string | null;
+  last_at: number;
 }

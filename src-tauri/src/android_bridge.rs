@@ -146,6 +146,40 @@ pub struct ExportJsonResult {
     pub uri: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackgroundListenRequest {
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NotifyMessageRequest<'a> {
+    title: &'a str,
+    body: &'a str,
+    peer_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChargingSyncRequest {
+    enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatteryStatus {
+    pub power_save_mode: bool,
+    pub ignoring_optimizations: bool,
+    pub is_charging: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingOpenPeerResponse {
+    peer_id: Option<String>,
+}
+
 /// Thin typed wrapper around `dev.localinbox.app.LocalInboxPlugin` (Kotlin).
 pub struct AndroidBridge<R: Runtime>(pub Arc<PluginHandle<R>>);
 
@@ -350,6 +384,61 @@ impl<R: Runtime> AndroidBridge<R> {
             .run_mobile_plugin_async("exportJsonDocument", ExportJsonRequest { file_name, content })
             .await
             .map_err(|e| e.to_string())
+    }
+
+    pub async fn set_background_listen(&self, enabled: bool) -> Result<(), String> {
+        let _: OkResponse = self
+            .0
+            .run_mobile_plugin_async("setBackgroundListen", BackgroundListenRequest { enabled })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn show_incoming_notification(
+        &self,
+        title: &str,
+        body: &str,
+        peer_id: Option<&str>,
+    ) -> Result<(), String> {
+        let _: OkResponse = self
+            .0
+            .run_mobile_plugin_async(
+                "showIncomingNotification",
+                NotifyMessageRequest {
+                    title,
+                    body,
+                    peer_id,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn get_battery_status(&self) -> Result<BatteryStatus, String> {
+        self.0
+            .run_mobile_plugin_async("getBatteryStatus", ())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn schedule_charging_sync(&self, enabled: bool) -> Result<(), String> {
+        let _: OkResponse = self
+            .0
+            .run_mobile_plugin_async("scheduleChargingSync", ChargingSyncRequest { enabled })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn take_pending_open_peer(&self) -> Result<Option<String>, String> {
+        let resp: PendingOpenPeerResponse = self
+            .0
+            .run_mobile_plugin_async("takePendingOpenPeer", ())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(resp.peer_id)
     }
 }
 

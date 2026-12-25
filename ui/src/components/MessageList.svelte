@@ -40,7 +40,8 @@
   async function openAtt(msg: MessageRecord, att: AttachmentRecord) {
     let targetPath = att.local_path;
     if (!targetPath) {
-      targetPath = await store.downloadAttachment(msg.peer_id, att);
+      // Open without saving permanently (auto-cleaned 24h preview cache).
+      targetPath = await store.previewAttachment(msg.peer_id, att);
     }
     if (!targetPath) return;
     try {
@@ -48,6 +49,10 @@
     } catch (e) {
       store.toast(`Could not open file: ${String(e)}`, "error", 4000);
     }
+  }
+
+  async function downloadAtt(msg: MessageRecord, att: AttachmentRecord) {
+    await store.downloadAttachment(msg.peer_id, att);
   }
 
   async function revealAtt(att: AttachmentRecord) {
@@ -145,8 +150,10 @@
               <div class="att-stack">
                 {#each msg.attachments as att (att.id)}
                   {@const prog = store.transfers[att.id]}
+                  {@const failedErr = store.failedTransfers[att.id]}
                   {@const isImg = isImageMime(att.mime_type, att.file_name)}
-                  {@const preview = isImg && !brokenImages[att.id] ? api.filePreviewUrl(att.local_path) : null}
+                  {@const localPreview = isImg && !brokenImages[att.id] ? api.filePreviewUrl(att.local_path) : null}
+                  {@const preview = localPreview ?? (isImg ? api.thumbDataUrl(att.thumb_bytes) : null)}
 
                   {#if preview}
                     <button
@@ -177,31 +184,64 @@
                           · {prog.total_bytes > 0
                             ? `${Math.min(100, Math.round((prog.bytes_done / prog.total_bytes) * 100))}%`
                             : "…"}
+                        {:else if failedErr}
+                          · Failed
                         {:else if att.local_path}
-                          · Ready
+                          · Saved
                         {:else}
-                          · Tap to download
+                          · Not downloaded
                         {/if}
                       </span>
                     </div>
                     <div class="file-actions">
-                      <button
-                        type="button"
-                        class="chip-btn"
-                        onclick={() => openAtt(msg, att)}
-                      >
-                        <Icon name={att.local_path ? "external" : "download"} size={13} />
-                        {att.local_path ? "Open" : "Get"}
-                      </button>
-                      {#if att.local_path && !store.isAndroid}
+                      {#if prog}
                         <button
                           type="button"
-                          class="chip-icon"
-                          onclick={() => revealAtt(att)}
-                          title="Show in folder"
-                          aria-label="Show in folder"
+                          class="chip-btn"
+                          onclick={() => store.cancelTransfer(att.id)}
+                          aria-label="Cancel download"
                         >
-                          <Icon name="folder" size={14} />
+                          <Icon name="close" size={13} />
+                          Cancel
+                        </button>
+                      {:else if att.local_path}
+                        <button
+                          type="button"
+                          class="chip-btn"
+                          onclick={() => openAtt(msg, att)}
+                        >
+                          <Icon name="external" size={13} />
+                          Open
+                        </button>
+                        {#if !store.isAndroid}
+                          <button
+                            type="button"
+                            class="chip-icon"
+                            onclick={() => revealAtt(att)}
+                            title="Show in folder"
+                            aria-label="Show in folder"
+                          >
+                            <Icon name="folder" size={14} />
+                          </button>
+                        {/if}
+                      {:else}
+                        <button
+                          type="button"
+                          class="chip-btn"
+                          onclick={() => openAtt(msg, att)}
+                          title="Open using temporary preview (auto-clears in 24h)"
+                        >
+                          <Icon name="external" size={13} />
+                          Open
+                        </button>
+                        <button
+                          type="button"
+                          class="chip-btn"
+                          onclick={() => downloadAtt(msg, att)}
+                          title={failedErr ? "Retry saving to your folder" : "Save permanently to your folder"}
+                        >
+                          <Icon name={failedErr ? "refresh" : "download"} size={13} />
+                          {failedErr ? "Retry" : "Download"}
                         </button>
                       {/if}
                     </div>

@@ -43,7 +43,11 @@
 -keep class dev.localinbox.app.ReleaseSaveDirArgs { *; }
 -keep class dev.localinbox.app.ExportToTreeUriArgs { *; }
 -keep class dev.localinbox.app.ExportJsonArgs { *; }
+-keep class dev.localinbox.app.BackgroundListenArgs { *; }
+-keep class dev.localinbox.app.NotifyMessageArgs { *; }
+-keep class dev.localinbox.app.ChargingSyncArgs { *; }
 -keep class dev.localinbox.app.TransferForegroundService { *; }
+-keep class dev.localinbox.app.ChargingSyncJobService { *; }
 -keep class dev.localinbox.app.UpdateInstallReceiver { *; }
 
 # Keep barcode-scanner plugin, ML Kit & CameraX classes under R8 full mode.

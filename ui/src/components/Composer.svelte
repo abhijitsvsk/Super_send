@@ -33,6 +33,26 @@
     }
   }
 
+  async function onPaste(e: ClipboardEvent) {
+    if (store.isAndroid || !e.clipboardData) return;
+    const items = Array.from(e.clipboardData.items);
+    const imgItem = items.find((it) => it.kind === "file" && it.type.startsWith("image/"));
+    if (!imgItem) return;
+    const file = imgItem.getAsFile();
+    if (!file) return;
+    e.preventDefault();
+    try {
+      const buf = await file.arrayBuffer();
+      const stagedPath = await api.stagePastedImage(Array.from(new Uint8Array(buf)), file.type || "image/png");
+      const caption = text.trim();
+      text = "";
+      if (textarea) textarea.style.height = "auto";
+      await store.sendFilePaths([stagedPath], caption);
+    } catch (err) {
+      store.toast(`Paste image failed: ${String(err)}`, "error");
+    }
+  }
+
   async function attachFiles() {
     try {
       const paths = await api.pickFiles(true);
@@ -121,6 +141,7 @@
       bind:value={text}
       oninput={autoSize}
       onkeydown={onKeyDown}
+      onpaste={onPaste}
       rows="1"
       placeholder={`Message ${store.activeTitle} or drop files…`}
       aria-label="Message input"

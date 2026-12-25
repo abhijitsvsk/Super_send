@@ -103,6 +103,10 @@ impl CoreConfig {
         self.data_dir.join("device.key")
     }
 
+    pub fn preview_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("preview_cache")
+    }
+
     pub fn default_for(display_name: impl Into<String>) -> Self {
         let data_dir = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -121,7 +125,7 @@ impl CoreConfig {
             beacon_port: Some(DEFAULT_BEACON_PORT),
             beacon_targets: None,
             enable_gateway_fallback: true,
-            auto_accept_paired: true,
+            auto_accept_paired: false,
             auto_accept_max_bytes: None,
         }
     }

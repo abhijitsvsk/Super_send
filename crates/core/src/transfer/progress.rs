@@ -51,6 +51,14 @@ pub enum InboxEvent {
         transfer_id: String,
         error: String,
     },
+    TransferCancelled {
+        transfer_id: String,
+        attachment_id: String,
+    },
+    PeerDownloadedFile {
+        peer_id: String,
+        blake3_hash: String,
+    },
     UpdateAvailable {
         peer_id: String,
         version_name: String,

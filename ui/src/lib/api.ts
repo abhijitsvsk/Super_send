@@ -7,6 +7,8 @@ import { isPreviewMode, mockApi } from "./mockApi";
 import type {
   AppVersionInfo,
   AttachmentRecord,
+  AutoAcceptPolicy,
+  BatteryStatus,
   DesktopPrefs,
   DeviceInfo,
   ExportChatResult,
@@ -14,11 +16,13 @@ import type {
   InboxEvent,
   MessageRecord,
   PairResult,
+  PeerChatSummary,
   PeerDiagnostics,
   PeerRecord,
   PendingUpdateOffer,
   SharedItem,
   StorageSettings,
+  StorageStats,
 } from "./types";
 
 const tauriApi = {
@@ -46,6 +50,22 @@ const tauriApi = {
   setPeerAddr: (peerId: string, addr: string) => invoke<void>("set_peer_addr", { peerId, addr }),
   downloadAttachment: (peerId: string, attachment: AttachmentRecord) =>
     invoke<string>("download_attachment", { peerId, attachment }),
+  previewAttachment: (peerId: string, attachment: AttachmentRecord) =>
+    invoke<string>("preview_attachment", { peerId, attachment }),
+  cancelTransfer: (attachmentId: string) =>
+    invoke<boolean>("cancel_transfer", { attachmentId }),
+  getAutoAcceptPolicy: () => invoke<AutoAcceptPolicy>("get_auto_accept_policy"),
+  setAutoAcceptPolicy: (policy: AutoAcceptPolicy) =>
+    invoke<AutoAcceptPolicy>("set_auto_accept_policy", { policy }),
+  getStorageStats: () => invoke<StorageStats>("get_storage_stats"),
+  clearPreviewCache: () => invoke<number>("clear_preview_cache"),
+  getPeerSummaries: () => invoke<PeerChatSummary[]>("get_peer_summaries"),
+  stagePastedImage: (bytes: number[], mimeType: string) =>
+    invoke<string>("stage_pasted_image", { bytes, mimeType }),
+  getBatteryStatus: () => invoke<BatteryStatus>("get_battery_status"),
+  getChargingSync: () => invoke<boolean>("get_charging_sync"),
+  setChargingSync: (enabled: boolean) => invoke<boolean>("set_charging_sync", { enabled }),
+  takePendingOpenPeer: () => invoke<string | null>("take_pending_open_peer"),
   takePendingShares: () => invoke<SharedItem[]>("take_pending_shares"),
   stageContentUri: (uri: string) => invoke<SharedItem>("stage_content_uri", { uri }),
   listPendingUpdate: () => invoke<PendingUpdateOffer | null>("list_pending_update"),
@@ -96,6 +116,9 @@ const tauriApi = {
   getTempCacheSize: () => invoke<number>("get_temp_cache_size"),
   clearTempCache: () => invoke<number>("clear_temp_cache"),
   openBatterySettings: () => invoke<void>("open_battery_settings"),
+  getAndroidBackgroundListen: () => invoke<boolean>("get_android_background_listen"),
+  setAndroidBackgroundListen: (enabled: boolean) =>
+    invoke<boolean>("set_android_background_listen", { enabled }),
   getDesktopPrefs: () => invoke<DesktopPrefs>("get_desktop_prefs"),
   setDesktopPrefs: (minimizeToTray: boolean, desktopNotifications: boolean) =>
     invoke<DesktopPrefs>("set_desktop_prefs", { minimizeToTray, desktopNotifications }),
@@ -161,6 +184,16 @@ const tauriApi = {
     } catch {
       return null;
     }
+  },
+
+  thumbDataUrl: (bytes: number[] | null | undefined): string | null => {
+    if (!bytes || bytes.length === 0) return null;
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.slice(i, i + chunk));
+    }
+    return `data:image/jpeg;base64,${btoa(binary)}`;
   },
 };
 

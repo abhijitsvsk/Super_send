@@ -58,6 +58,95 @@ pub struct PeerDiagnostics {
 }
 
 pub const MAX_UPDATE_APK_BYTES: u64 = 250 * 1024 * 1024;
+pub const MAX_THUMB_SOURCE_BYTES: u64 = 25 * 1024 * 1024;
+pub const MAX_THUMB_OUTPUT_BYTES: usize = 32 * 1024;
+pub const PREVIEW_MAX_AGE_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StorageStats {
+    pub blobs_bytes: u64,
+    pub preview_cache_bytes: u64,
+}
+
+fn dir_size_recursive(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                total = total.saturating_add(dir_size_recursive(&p));
+            }
+        }
+    }
+    total
+}
+
+fn prune_dir_older_than(dir: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                let stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .map(|age| age > max_age)
+                    .unwrap_or(false);
+                if stale {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+fn parse_auto_accept_policy(policy: &str) -> (bool, Option<u64>) {
+    match policy {
+        "10mb" => (true, Some(10 * 1024 * 1024)),
+        "50mb" => (true, Some(50 * 1024 * 1024)),
+        "always" => (true, None),
+        _ => (false, None),
+    }
+}
+
+fn generate_image_thumbnail(path: &Path, mime_type: &str) -> Option<Vec<u8>> {
+    if !mime_type.starts_with("image/") {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_THUMB_SOURCE_BYTES {
+        return None;
+    }
+    let img = image::open(path).ok()?;
+    let thumb = img.thumbnail(320, 320);
+    let mut buf = std::io::Cursor::new(Vec::new());
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 70);
+    thumb.write_with_encoder(encoder).ok()?;
+    let bytes = buf.into_inner();
+    if bytes.len() <= MAX_THUMB_OUTPUT_BYTES {
+        return Some(bytes);
+    }
+    // Retry smaller if a detailed photo exceeded 32 KB.
+    let smaller = img.thumbnail(192, 192);
+    let mut buf2 = std::io::Cursor::new(Vec::new());
+    let enc2 = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf2, 55);
+    smaller.write_with_encoder(enc2).ok()?;
+    let bytes2 = buf2.into_inner();
+    if bytes2.len() <= MAX_THUMB_OUTPUT_BYTES {
+        Some(bytes2)
+    } else {
+        None
+    }
+}
 
 /// Optional platform hook invoked on Android after exporting a received blob to a temp file
 /// so it can be copied into a user-selected SAF directory (`ACTION_OPEN_DOCUMENT_TREE`).
@@ -114,6 +203,7 @@ struct Inner {
     config: CoreConfig,
     display_name: Arc<std::sync::RwLock<String>>,
     download_dir: Arc<std::sync::RwLock<PathBuf>>,
+    auto_accept_policy: Arc<std::sync::RwLock<String>>,
     saf_export_hook: Arc<std::sync::RwLock<Option<SafExportHook>>>,
     db: Database,
     endpoint: Endpoint,
@@ -125,6 +215,8 @@ struct Inner {
     events: broadcast::Sender<InboxEvent>,
     /// Authoritative non-lossy count of currently active send/receive transfers.
     active_transfer_count: Arc<AtomicUsize>,
+    /// Active attachment download cancellation channels keyed by `attachment_id`.
+    active_download_cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     /// Wakes the LAN broadcast beacon loop immediately on send/resume/diagnose.
     beacon_poke: Arc<Notify>,
     beacon_listening: Arc<AtomicBool>,
@@ -180,6 +272,27 @@ impl InboxService {
             None => strip_windows_verbatim(&config.download_dir),
         };
         let _ = fs::create_dir_all(&initial_download_dir);
+        let preview_dir = config.preview_cache_dir();
+        let _ = fs::create_dir_all(&preview_dir);
+        prune_dir_older_than(&preview_dir, Duration::from_secs(PREVIEW_MAX_AGE_SECS));
+
+        let persisted_auto = db
+            .get_setting("auto_accept_policy")
+            .await
+            .ok()
+            .flatten()
+            .filter(|s| matches!(s.as_str(), "off" | "10mb" | "50mb" | "always"));
+        let initial_policy = persisted_auto.unwrap_or_else(|| {
+            if config.auto_accept_paired {
+                match config.auto_accept_max_bytes {
+                    Some(m) if m <= 10 * 1024 * 1024 => "10mb".to_string(),
+                    Some(m) if m <= 50 * 1024 * 1024 => "50mb".to_string(),
+                    _ => "always".to_string(),
+                }
+            } else {
+                "off".to_string()
+            }
+        });
         let store = FsStore::load(config.blob_store_dir())
             .await
             .map_err(|e| InboxError::Transfer(format!("failed to load FsStore: {e}")))?;
@@ -210,6 +323,8 @@ impl InboxService {
 
         let (events, _) = broadcast::channel(256);
         let active_transfer_count = Arc::new(AtomicUsize::new(0));
+        let active_download_cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let beacon_poke = Arc::new(Notify::new());
         let beacon_listening = Arc::new(AtomicBool::new(false));
         let mdns_active = mdns.is_some();
@@ -219,6 +334,7 @@ impl InboxService {
 
         let display_name = Arc::new(std::sync::RwLock::new(initial_name));
         let download_dir = Arc::new(std::sync::RwLock::new(initial_download_dir));
+        let auto_accept_policy = Arc::new(std::sync::RwLock::new(initial_policy));
         let saf_export_hook: Arc<std::sync::RwLock<Option<SafExportHook>>> =
             Arc::new(std::sync::RwLock::new(None));
 
@@ -226,6 +342,7 @@ impl InboxService {
             config: config.clone(),
             display_name: display_name.clone(),
             download_dir: download_dir.clone(),
+            auto_accept_policy: auto_accept_policy.clone(),
             saf_export_hook: saf_export_hook.clone(),
             db: db.clone(),
             endpoint: endpoint.clone(),
@@ -234,6 +351,7 @@ impl InboxService {
             memory_lookup: memory_lookup.clone(),
             events: events.clone(),
             active_transfer_count: active_transfer_count.clone(),
+            active_download_cancels: active_download_cancels.clone(),
             active_pairing_nonces: active_pairing_nonces.clone(),
         };
 
@@ -255,6 +373,7 @@ impl InboxService {
                 config,
                 display_name,
                 download_dir,
+                auto_accept_policy,
                 saf_export_hook,
                 db,
                 endpoint,
@@ -265,6 +384,7 @@ impl InboxService {
                 _mdns: mdns.clone(),
                 events,
                 active_transfer_count,
+                active_download_cancels,
                 beacon_poke: beacon_poke.clone(),
                 beacon_listening: beacon_listening.clone(),
                 mdns_active,
@@ -541,6 +661,65 @@ impl InboxService {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = default_dir.clone();
         Ok(default_dir)
+    }
+
+    pub fn auto_accept_policy(&self) -> String {
+        self.inner
+            .auto_accept_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub async fn set_auto_accept_policy(&self, policy: &str) -> Result<String> {
+        let normalized = match policy {
+            "off" | "10mb" | "50mb" | "always" => policy.to_string(),
+            _ => {
+                return Err(InboxError::InvalidPath(format!(
+                    "invalid auto-download policy: {policy}"
+                )));
+            }
+        };
+        self.inner
+            .db
+            .set_setting("auto_accept_policy", &normalized)
+            .await?;
+        *self
+            .inner
+            .auto_accept_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = normalized.clone();
+        Ok(normalized)
+    }
+
+    pub fn storage_stats(&self) -> StorageStats {
+        StorageStats {
+            blobs_bytes: dir_size_recursive(&self.inner.config.blob_store_dir()),
+            preview_cache_bytes: dir_size_recursive(&self.inner.config.preview_cache_dir()),
+        }
+    }
+
+    pub fn clear_preview_cache(&self) -> u64 {
+        let dir = self.inner.config.preview_cache_dir();
+        let before = dir_size_recursive(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        before
+    }
+
+    pub fn cancel_transfer(&self, attachment_id: &str) -> bool {
+        let tx = self
+            .inner
+            .active_download_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(attachment_id);
+        if let Some(sender) = tx {
+            let _ = sender.send(true);
+            true
+        } else {
+            false
+        }
     }
 
     pub async fn set_display_name(&self, name: &str) -> Result<String> {
@@ -912,6 +1091,17 @@ impl InboxService {
             Some(strip_windows_verbatim(abs_path).to_string_lossy().to_string())
         };
 
+        let thumb_bytes = if mime_type.starts_with("image/") && size_bytes <= MAX_THUMB_SOURCE_BYTES {
+            let p_clone = abs_path.to_path_buf();
+            let m_clone = mime_type.clone();
+            tokio::task::spawn_blocking(move || generate_image_thumbnail(&p_clone, &m_clone))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
         let msg_id = Ulid::new().to_string();
         let att_id = Ulid::new().to_string();
         let now = Utc::now().timestamp_millis();
@@ -923,7 +1113,7 @@ impl InboxService {
             mime_type,
             size_bytes,
             local_path: clean_local_path,
-            thumb_bytes: None,
+            thumb_bytes,
             created_at: now,
         };
 
@@ -973,7 +1163,14 @@ impl InboxService {
             .await?;
 
         if peer_id != "self" {
-            self.push_message_to_peer(&msg).await?;
+            self.poke_discovery();
+            let svc = self.clone();
+            let msg_clone = msg.clone();
+            tokio::spawn(async move {
+                if let Err(err) = svc.push_message_to_peer(&msg_clone).await {
+                    tracing::warn!(%err, msg_id = %msg_clone.id, "peer offline; file message stays queued for sync");
+                }
+            });
         }
 
         Ok(msg)
@@ -1228,9 +1425,11 @@ impl InboxService {
             });
         }
 
-        if self.inner.config.auto_accept_paired {
+        let policy = self.auto_accept_policy();
+        let (enabled, max_bytes) = parse_auto_accept_policy(&policy);
+        if enabled {
             for att in atts {
-                if let Some(max) = self.inner.config.auto_accept_max_bytes {
+                if let Some(max) = max_bytes {
                     if att.size_bytes > max {
                         continue;
                     }
@@ -1249,7 +1448,7 @@ impl InboxService {
     }
 
     /// Downloads (or resumes from partial `FsStore` chunks) a BLAKE3-verified attachment
-    /// and exports it cleanly via `ExportMode::TryReference`.
+    /// and exports it permanently to `download_dir` (or Android SAF folder).
     pub async fn download_attachment(
         &self,
         peer_id: &str,
@@ -1270,8 +1469,45 @@ impl InboxService {
             &self.inner.endpoint,
             &self.inner.events,
             &self.inner.active_transfer_count,
+            &self.inner.active_download_cancels,
             peer_id,
             att,
+            None,
+        )
+        .await
+    }
+
+    /// Downloads an attachment into the auto-cleaned 24h `preview_cache/` folder so the user
+    /// can open/view it immediately **without** saving a permanent copy to Downloads.
+    pub async fn preview_attachment(
+        &self,
+        peer_id: &str,
+        att: &AttachmentRecord,
+    ) -> Result<PathBuf> {
+        let cache_dir = self.inner.config.preview_cache_dir();
+        fs::create_dir_all(&cache_dir)?;
+        let safe_name = sanitize_file_name(&att.file_name)?;
+        let prefix: String = att.blake3_hash.chars().take(12).collect();
+        let cached = strip_windows_verbatim(&cache_dir.join(format!("{prefix}_{safe_name}")));
+        if cached.is_file() {
+            // Refresh mtime so recently opened previews stay warm.
+            if let Ok(f) = fs::OpenOptions::new().write(true).open(&cached) {
+                let _ = f.set_modified(std::time::SystemTime::now());
+            }
+            return Ok(cached);
+        }
+        download_attachment_inner(
+            &cache_dir,
+            None,
+            &self.inner.db,
+            &self.inner.store,
+            &self.inner.endpoint,
+            &self.inner.events,
+            &self.inner.active_transfer_count,
+            &self.inner.active_download_cancels,
+            peer_id,
+            att,
+            Some(cached),
         )
         .await
     }
@@ -1676,6 +1912,7 @@ struct SyncProtocolHandler {
     config: CoreConfig,
     display_name: Arc<std::sync::RwLock<String>>,
     download_dir: Arc<std::sync::RwLock<PathBuf>>,
+    auto_accept_policy: Arc<std::sync::RwLock<String>>,
     saf_export_hook: Arc<std::sync::RwLock<Option<SafExportHook>>>,
     db: Database,
     endpoint: Endpoint,
@@ -1684,6 +1921,7 @@ struct SyncProtocolHandler {
     memory_lookup: MemoryLookup,
     events: broadcast::Sender<InboxEvent>,
     active_transfer_count: Arc<AtomicUsize>,
+    active_download_cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     active_pairing_nonces: Arc<Mutex<HashMap<String, i64>>>,
 }
 
@@ -1879,10 +2117,16 @@ impl ProtocolHandler for SyncProtocolHandler {
                     });
                 }
 
-                // Trigger live auto-download for paired peers (matches handle_incoming_message).
-                if inserted && self.config.auto_accept_paired {
+                // Trigger live auto-download only when policy allows (default is "off" — manual WhatsApp-style download).
+                let policy = self
+                    .auto_accept_policy
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let (auto_enabled, max_bytes) = parse_auto_accept_policy(&policy);
+                if inserted && auto_enabled {
                     for att in atts {
-                        if let Some(max) = self.config.auto_accept_max_bytes {
+                        if let Some(max) = max_bytes {
                             if att.size_bytes > max {
                                 continue;
                             }
@@ -1902,6 +2146,7 @@ impl ProtocolHandler for SyncProtocolHandler {
                             .clone();
                         let events = self.events.clone();
                         let active_count = self.active_transfer_count.clone();
+                        let cancels = self.active_download_cancels.clone();
                         let pid = peer_str.clone();
                         tokio::spawn(async move {
                             if let Err(err) = download_attachment_inner(
@@ -1912,8 +2157,10 @@ impl ProtocolHandler for SyncProtocolHandler {
                                 &endpoint,
                                 &events,
                                 &active_count,
+                                &cancels,
                                 &pid,
                                 &att,
+                                None,
                             )
                             .await
                             {
@@ -2251,7 +2498,6 @@ impl ProtocolHandler for AuthorizedBlobsHandler {
                     }
                     tracing::info!(%remote_id, hash = %get_req.hash, "serving authorized blob get");
                     let transfer_id = Ulid::new().to_string();
-                    let started = Instant::now();
                     let guard = ActiveTransferGuard::new(
                         self.events.clone(),
                         self.active_transfer_count.clone(),
@@ -2270,13 +2516,9 @@ impl ProtocolHandler for AuthorizedBlobsHandler {
                         return Err(AcceptError::from_err(e));
                     }
                     guard.complete();
-                    let _ = self.events.send(InboxEvent::TransferCompleted {
-                        transfer_id,
-                        attachment_id: hash_str,
-                        local_path: String::new(),
-                        bytes_total: 0,
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        avg_mbps: 0.0,
+                    let _ = self.events.send(InboxEvent::PeerDownloadedFile {
+                        peer_id: remote_id.to_string(),
+                        blake3_hash: hash_str,
                     });
                     tracing::info!(%remote_id, "handle_get finished cleanly");
                 }
@@ -2300,9 +2542,12 @@ async fn download_attachment_inner(
     endpoint: &Endpoint,
     events: &broadcast::Sender<InboxEvent>,
     active_count: &Arc<AtomicUsize>,
+    cancels: &Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     peer_id: &str,
     att: &AttachmentRecord,
+    preview_target: Option<PathBuf>,
 ) -> Result<PathBuf> {
+    let is_preview = preview_target.is_some();
     let peer = db
         .get_peer(peer_id)
         .await?
@@ -2341,7 +2586,13 @@ async fn download_attachment_inner(
     );
     let downloader = store.downloader(endpoint);
     let mut last_bytes = 0u64;
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(att.id.clone(), cancel_tx);
 
+    let mut cancelled = false;
     let stream_res = async {
         let mut dl = downloader
             .download(hash, [remote_id])
@@ -2349,7 +2600,20 @@ async fn download_attachment_inner(
             .await
             .map_err(|e| InboxError::Transfer(format!("download start failed: {e}")))?;
 
-        while let Some(item) = dl.next().await {
+        loop {
+            let next_item = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        cancelled = true;
+                        return Err(InboxError::Transfer("Transfer cancelled".into()));
+                    }
+                    continue;
+                }
+                item = dl.next() => item,
+            };
+            let Some(item) = next_item else {
+                break;
+            };
             match item {
                 DownloadProgressItem::Progress(bytes_done) => {
                     last_bytes = bytes_done;
@@ -2358,7 +2622,11 @@ async fn download_attachment_inner(
                             transfer_id: transfer_id.clone(),
                             attachment_id: att.id.clone(),
                             direction: "receive".into(),
-                            phase: "downloading".into(),
+                            phase: if is_preview {
+                                "previewing".into()
+                            } else {
+                                "downloading".into()
+                            },
                             bytes_done,
                             total_bytes: att.size_bytes,
                             speed_bps,
@@ -2385,13 +2653,68 @@ async fn download_attachment_inner(
     }
     .await;
 
+    cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&att.id);
+
     if let Err(err) = stream_res {
         let err_msg = err.to_string();
+        if cancelled {
+            let _ = db
+                .update_transfer_progress(&transfer_id, "cancelled", last_bytes, None)
+                .await;
+            active_guard.complete();
+            let _ = events.send(InboxEvent::TransferCancelled {
+                transfer_id,
+                attachment_id: att.id.clone(),
+            });
+            return Err(err);
+        }
         let _ = db
             .update_transfer_progress(&transfer_id, "failed", last_bytes, Some(&err_msg))
             .await;
         active_guard.fail(err_msg);
         return Err(err);
+    }
+
+    // Preview mode: export a copy into the 24h preview_cache WITHOUT setting attachments.local_path.
+    if let Some(target_path) = preview_target {
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Err(e) = store
+            .blobs()
+            .export_with_opts(ExportOptions {
+                hash,
+                target: target_path.clone(),
+                mode: ExportMode::Copy,
+            })
+            .finish()
+            .await
+        {
+            let err_msg = format!("preview export failed: {e:?}");
+            let _ = db
+                .update_transfer_progress(&transfer_id, "failed", last_bytes, Some(&err_msg))
+                .await;
+            active_guard.fail(err_msg.clone());
+            return Err(InboxError::Transfer(err_msg));
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let avg_mbps = sampler.avg_mbps(att.size_bytes);
+        let _ = db
+            .update_transfer_progress(&transfer_id, "completed", att.size_bytes, None)
+            .await;
+        active_guard.complete();
+        let _ = events.send(InboxEvent::TransferCompleted {
+            transfer_id,
+            attachment_id: att.id.clone(),
+            local_path: String::new(), // empty so UI doesn't treat temp preview as permanent save
+            bytes_total: att.size_bytes,
+            elapsed_ms,
+            avg_mbps,
+        });
+        return Ok(target_path);
     }
 
     // If an Android user-picked SAF tree URI is configured and a hook is installed,
@@ -2988,5 +3311,97 @@ mod tests {
         let _ = eof_router.shutdown().await;
         eof_ep.close().await;
         sender.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_file_send_queues_preview_skips_local_path_and_thumb_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Default CoreConfig::default_for must have auto_accept_paired == false (manual download).
+        let default_cfg = CoreConfig::default_for("default-check");
+        assert!(!default_cfg.auto_accept_paired, "auto_accept_paired must default to false");
+
+        let sender = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "off-sender", false),
+            &tmp.path().join("off-sender.key"),
+        )
+        .await
+        .unwrap();
+        let recv_cfg = test_cfg(tmp.path(), "off-recv", false);
+        let recv_key = tmp.path().join("off-recv.key");
+        let receiver1 = InboxService::start_with_file_key(recv_cfg.clone(), &recv_key)
+            .await
+            .unwrap();
+        let (_, ticket) = receiver1.create_pairing_ticket().unwrap();
+        let (peer_r, _) = sender.pair_with_ticket(&ticket).await.unwrap();
+        receiver1.shutdown().await.unwrap();
+
+        // Create a valid small PNG so thumbnail generation is exercised end-to-end.
+        let img_path = tmp.path().join("sample.png");
+        let img = image::RgbImage::from_fn(400, 300, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        img.save(&img_path).unwrap();
+
+        // Offline send must return Ok with delivery_state == "queued" (no red error toast!).
+        let sent = sender
+            .send_file_message(&peer_r.node_id, &img_path, "offline pic")
+            .await
+            .unwrap();
+        assert_eq!(sent.delivery_state, "queued");
+        let thumb = sent.attachments[0].thumb_bytes.as_ref().expect("expected JPEG thumbnail");
+        assert!(thumb.len() <= MAX_THUMB_OUTPUT_BYTES && thumb.starts_with(&[0xFF, 0xD8]));
+
+        // Bring receiver online with auto-download OFF and sync manually.
+        let receiver2 = InboxService::start_with_file_key(recv_cfg, &recv_key)
+            .await
+            .unwrap();
+        let (_, ticket2) = receiver2.create_pairing_ticket().unwrap();
+        let _ = sender.pair_with_ticket(&ticket2).await.unwrap();
+        let _ = receiver2.sync_with_peer(&sender.node_id().to_string()).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        let recv_msgs = receiver2
+            .db()
+            .list_messages(&sender.node_id().to_string(), None, 20)
+            .await
+            .unwrap();
+        let received_msg = recv_msgs.iter().find(|m| m.id == sent.id).expect("message should sync");
+        let att = &received_msg.attachments[0];
+        assert!(att.local_path.is_none(), "manual download mode must not auto-save to Downloads");
+        assert!(att.thumb_bytes.is_some(), "thumbnail must transfer with message metadata");
+
+        // Preview downloads into preview_cache WITHOUT setting attachments.local_path.
+        let preview_path = receiver2
+            .preview_attachment(&sender.node_id().to_string(), att)
+            .await
+            .unwrap();
+        assert!(preview_path.exists());
+        let after_preview = receiver2
+            .db()
+            .list_messages(&sender.node_id().to_string(), None, 20)
+            .await
+            .unwrap();
+        assert!(
+            after_preview
+                .iter()
+                .find(|m| m.id == sent.id)
+                .unwrap()
+                .attachments[0]
+                .local_path
+                .is_none(),
+            "preview must NOT mark attachment as permanently downloaded"
+        );
+        assert!(receiver2.storage_stats().preview_cache_bytes > 0);
+        assert!(receiver2.clear_preview_cache() > 0);
+        assert_eq!(receiver2.storage_stats().preview_cache_bytes, 0);
+
+        // Policy persistence & peer summaries check.
+        assert_eq!(receiver2.set_auto_accept_policy("10mb").await.unwrap(), "10mb");
+        assert_eq!(receiver2.auto_accept_policy(), "10mb");
+        let summaries = receiver2.db().get_peer_summaries().await.unwrap();
+        assert!(summaries.iter().any(|s| s.peer_id == sender.node_id().to_string() && s.last_body == "offline pic"));
+
+        sender.shutdown().await.unwrap();
+        receiver2.shutdown().await.unwrap();
     }
 }

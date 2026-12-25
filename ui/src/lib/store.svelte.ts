@@ -2,15 +2,19 @@ import { api } from "./api";
 import type {
   AppVersionInfo,
   AttachmentRecord,
+  AutoAcceptPolicy,
+  BatteryStatus,
   DesktopPrefs,
   DeviceInfo,
   FilterTab,
   InboxEvent,
   MessageRecord,
+  PeerChatSummary,
   PeerRecord,
   PendingUpdateOffer,
   SharedItem,
   StorageSettings,
+  StorageStats,
   ThemeMode,
   ToastItem,
   TransferProgressState,
@@ -44,14 +48,21 @@ class AppStore {
   device = $state<DeviceInfo | null>(null);
   appVersion = $state<AppVersionInfo | null>(null);
   storageSettings = $state<StorageSettings | null>(null);
+  storageStats = $state<StorageStats>({ blobs_bytes: 0, preview_cache_bytes: 0 });
+  autoAcceptPolicy = $state<AutoAcceptPolicy>("off");
+  batteryStatus = $state<BatteryStatus | null>(null);
+  chargingSync = $state(false);
   desktopPrefs = $state<DesktopPrefs>({
     minimize_to_tray: true,
     desktop_notifications: true,
   });
 
   peers = $state<PeerRecord[]>([]);
+  summariesByPeer = $state<Record<string, PeerChatSummary>>({});
+  unreadByPeer = $state<Record<string, number>>({});
   onlineMap = $state<Record<string, boolean>>({});
   repairNeededByPeer = $state<Record<string, string>>({});
+  failedTransfers = $state<Record<string, string>>({});
   activePeerId = $state<string | null>(null);
   filterTab = $state<FilterTab>("all");
   searchQuery = $state("");
@@ -156,6 +167,17 @@ class AppStore {
     window.addEventListener("localinbox-share", () => {
       void this.pullShares();
     });
+    window.addEventListener("supersend-open-peer", (e: Event) => {
+      const peerId = (e as CustomEvent<{ peerId?: string }>).detail?.peerId;
+      if (peerId && this.ready) {
+        void this.selectPeer(peerId);
+      }
+    });
+    window.addEventListener("supersend-charging-sync", () => {
+      if (!this.ready) return;
+      void api.pokeDiscovery().catch(() => {});
+      void this.refreshPeerStatuses();
+    });
     window.addEventListener("supersend-update-status", (e: Event) => {
       const detail = (e as CustomEvent<{ status: string; message: string }>).detail;
       if (!detail) return;
@@ -217,6 +239,9 @@ class AppStore {
         onboardingDone,
         skipFlag,
         drainedShares,
+        autoPolicy,
+        summaries,
+        pendingOpenPeer,
       ] = await Promise.all([
         api.deviceInfo(),
         api.listPeers(),
@@ -227,17 +252,29 @@ class AppStore {
         api.getOnboardingDone().catch(() => true),
         api.shouldSkipOnboardingFlag().catch(() => false),
         api.takePendingShares().catch((): SharedItem[] => []),
+        api.getAutoAcceptPolicy().catch((): AutoAcceptPolicy => "off"),
+        api.getPeerSummaries().catch((): PeerChatSummary[] => []),
+        api.takePendingOpenPeer().catch(() => null),
       ]);
       this.device = info;
       this.peers = peers;
       this.appVersion = ver;
+      this.autoAcceptPolicy = autoPolicy;
       if (updateOffer) this.pendingUpdate = updateOffer;
       if (storage) this.storageSettings = storage;
       if (prefs) this.desktopPrefs = prefs;
+      if (summaries.length > 0) {
+        const map: Record<string, PeerChatSummary> = {};
+        for (const s of summaries) map[s.peer_id] = s;
+        this.summariesByPeer = map;
+      }
       if (drainedShares.length > 0) {
         this.pendingShares = [...this.pendingShares, ...drainedShares];
       }
-      if (!this.activePeerId && peers.length > 0) {
+      if (pendingOpenPeer && peers.some((p) => p.node_id === pendingOpenPeer)) {
+        this.activePeerId = pendingOpenPeer;
+        this.mobileChatOpen = true;
+      } else if (!this.activePeerId && peers.length > 0) {
         this.activePeerId = peers[0].node_id;
       }
 
@@ -269,6 +306,32 @@ class AppStore {
   async refreshStorageSettings() {
     try {
       this.storageSettings = await api.getStorageSettings();
+      this.storageStats = await api.getStorageStats();
+    } catch {
+      // ignore
+    }
+  }
+
+  async refreshSummaries() {
+    try {
+      const list = await api.getPeerSummaries();
+      const map: Record<string, PeerChatSummary> = {};
+      for (const s of list) map[s.peer_id] = s;
+      this.summariesByPeer = map;
+    } catch {
+      // ignore
+    }
+  }
+
+  async refreshBatteryStatus() {
+    if (!this.isAndroid) return;
+    try {
+      const [status, chSync] = await Promise.all([
+        api.getBatteryStatus(),
+        api.getChargingSync(),
+      ]);
+      this.batteryStatus = status;
+      this.chargingSync = chSync;
     } catch {
       // ignore
     }
@@ -324,6 +387,11 @@ class AppStore {
     this.activePeerId = peerId;
     this.mobileChatOpen = Boolean(peerId);
     this.replyTo = null;
+    if (peerId && this.unreadByPeer[peerId]) {
+      const next = { ...this.unreadByPeer };
+      delete next[peerId];
+      this.unreadByPeer = next;
+    }
     await this.loadMessages();
     if (peerId) {
       void api.syncPeer(peerId).catch(() => {});
@@ -372,6 +440,7 @@ class AppStore {
       await api.sendText(this.activePeerId, trimmed, replyId);
       this.replyTo = null;
       await this.loadMessages();
+      void this.refreshSummaries();
       return true;
     } catch (e) {
       this.toast(`Send failed: ${String(e)}`, "error");
@@ -396,9 +465,13 @@ class AppStore {
           }
           localPath = staged.path;
         }
-        await api.sendFile(this.activePeerId, localPath, caption);
+        const sent = await api.sendFile(this.activePeerId, localPath, caption);
         caption = "";
         await this.loadMessages();
+        void this.refreshSummaries();
+        if (sent.delivery_state === "queued" && !this.onlineMap[this.activePeerId]) {
+          this.toast("Queued — will send automatically when device reconnects", "info", 2800);
+        }
       } catch (e) {
         this.toast(`File send failed: ${String(e)}`, "error");
       }
@@ -416,15 +489,46 @@ class AppStore {
   }
 
   async downloadAttachment(peerId: string, att: AttachmentRecord) {
+    const nextFailed = { ...this.failedTransfers };
+    delete nextFailed[att.id];
+    this.failedTransfers = nextFailed;
     try {
-      this.toast(`Downloading ${att.file_name}…`, "info", 2200);
+      this.toast(`Downloading ${att.file_name}…`, "info", 2000);
       const savedPath = await api.downloadAttachment(peerId, att);
       await this.loadMessages();
       this.toast(`Saved ${att.file_name}`, "success", 2600);
       return savedPath;
     } catch (e) {
-      this.toast(`Download failed: ${String(e)}`, "error", 4500);
+      const msg = String(e);
+      if (!msg.toLowerCase().includes("cancel")) {
+        this.failedTransfers = { ...this.failedTransfers, [att.id]: msg };
+        this.toast(`Download failed: ${msg}`, "error", 4500);
+      }
       return null;
+    }
+  }
+
+  async previewAttachment(peerId: string, att: AttachmentRecord) {
+    const nextFailed = { ...this.failedTransfers };
+    delete nextFailed[att.id];
+    this.failedTransfers = nextFailed;
+    try {
+      return await api.previewAttachment(peerId, att);
+    } catch (e) {
+      const msg = String(e);
+      if (!msg.toLowerCase().includes("cancel")) {
+        this.failedTransfers = { ...this.failedTransfers, [att.id]: msg };
+        this.toast(`Preview failed: ${msg}`, "error", 4000);
+      }
+      return null;
+    }
+  }
+
+  async cancelTransfer(attachmentId: string) {
+    try {
+      await api.cancelTransfer(attachmentId);
+    } catch {
+      // ignore
     }
   }
 
@@ -536,9 +640,14 @@ class AppStore {
         if (ev.peer_id === this.activePeerId) {
           await this.loadMessages();
         } else {
+          this.unreadByPeer = {
+            ...this.unreadByPeer,
+            [ev.peer_id]: (this.unreadByPeer[ev.peer_id] ?? 0) + 1,
+          };
           const p = this.peers.find((x) => x.node_id === ev.peer_id);
           this.toast(`New message from ${p?.display_name ?? "paired device"}`, "info", 2600);
         }
+        void this.refreshSummaries();
         void this.refreshPeers();
         break;
       case "message_delivered":
@@ -566,10 +675,22 @@ class AppStore {
         const next = { ...this.transfers };
         delete next[ev.attachment_id];
         this.transfers = next;
-        await this.loadMessages();
-        this.toast(`Transfer complete (${ev.avg_mbps.toFixed(1)} Mbps)`, "success", 2400);
+        if (ev.local_path) {
+          await this.loadMessages();
+          this.toast(`Transfer complete (${ev.avg_mbps.toFixed(1)} Mbps)`, "success", 2400);
+        }
         break;
       }
+      case "transfer_cancelled": {
+        const next = { ...this.transfers };
+        delete next[ev.attachment_id];
+        this.transfers = next;
+        this.toast("Download cancelled", "info", 1800);
+        break;
+      }
+      case "peer_downloaded_file":
+        // Outgoing pull completed cleanly on peer's end — no fake 0.0 Mbps toast.
+        break;
       case "transfer_failed":
         this.toast(`Transfer failed: ${ev.error}`, "error", 4500);
         break;

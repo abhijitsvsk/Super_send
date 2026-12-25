@@ -10,13 +10,16 @@
   let pickingFolder = $state(false);
   let tempCacheBytes = $state(0);
   let clearingCache = $state(false);
+  let bgListenEnabled = $state(false);
+  let togglingBgListen = $state(false);
+  let togglingChargingSync = $state(false);
   let autostartEnabled = $state(false);
   let togglingAutostart = $state(false);
   let exportingChats = $state(false);
   let otaPeerId = $state("");
   let otaApkPath = $state("");
   let otaVerName = $state("1.0.0");
-  let otaVerCode = $state("1008");
+  let otaVerCode = $state("1009");
   let otaAbi = $state("arm64-v8a");
   let otaSending = $state(false);
 
@@ -26,6 +29,8 @@
       void store.refreshStorageSettings();
       if (store.isAndroid) {
         void api.getTempCacheSize().then((b) => (tempCacheBytes = b)).catch(() => {});
+        void api.getAndroidBackgroundListen().then((on) => (bgListenEnabled = on)).catch(() => {});
+        void store.refreshBatteryStatus();
       } else if (!isPreviewMode()) {
         void import("@tauri-apps/plugin-autostart")
           .then((m) => m.isEnabled())
@@ -78,11 +83,42 @@
     }
   }
 
+  async function changeAutoAccept(policy: "off" | "10mb" | "50mb" | "always") {
+    try {
+      store.autoAcceptPolicy = await api.setAutoAcceptPolicy(policy);
+      store.toast("Download preference saved", "success", 2000);
+    } catch (e) {
+      store.toast(`Could not save preference: ${String(e)}`, "error");
+    }
+  }
+
+  async function toggleChargingSync(next: boolean) {
+    togglingChargingSync = true;
+    try {
+      store.chargingSync = await api.setChargingSync(next);
+      store.toast(
+        store.chargingSync
+          ? "Will sync on Wi-Fi while charging"
+          : "Charging sync turned off",
+        "success",
+        2400,
+      );
+    } catch (e) {
+      store.toast(`Could not update charging sync: ${String(e)}`, "error");
+    } finally {
+      togglingChargingSync = false;
+    }
+  }
+
   async function clearCache() {
     clearingCache = true;
     try {
-      const freed = await api.clearTempCache();
-      tempCacheBytes = await api.getTempCacheSize().catch(() => 0);
+      let freed = await api.clearPreviewCache().catch(() => 0);
+      if (store.isAndroid) {
+        freed += await api.clearTempCache().catch(() => 0);
+        tempCacheBytes = await api.getTempCacheSize().catch(() => 0);
+      }
+      store.storageStats = await api.getStorageStats().catch(() => store.storageStats);
       store.toast(`Cleared ${formatBytes(freed)} of temp files`, "success", 2500);
     } catch (e) {
       store.toast(`Clear failed: ${String(e)}`, "error");
@@ -128,6 +164,24 @@
       await api.openBatterySettings();
     } catch (e) {
       store.toast(`Could not open battery settings: ${String(e)}`, "error");
+    }
+  }
+
+  async function toggleBgListen(next: boolean) {
+    togglingBgListen = true;
+    try {
+      bgListenEnabled = await api.setAndroidBackgroundListen(next);
+      store.toast(
+        bgListenEnabled
+          ? "Background listening enabled on local Wi-Fi"
+          : "Background listening turned off",
+        "success",
+        2400,
+      );
+    } catch (e) {
+      store.toast(`Could not update background mode: ${String(e)}`, "error");
+    } finally {
+      togglingBgListen = false;
     }
   }
 
@@ -313,14 +367,62 @@
             {#if store.storageSettings?.is_cross_drive && !store.isAndroid}
               <p class="warn-note">Cross-drive Windows save: files are saved here and a copy is kept inside app data.</p>
             {/if}
+            <div class="policy-row">
+              <label for="auto-download-select">Auto-download incoming files</label>
+              <select
+                id="auto-download-select"
+                value={store.autoAcceptPolicy}
+                onchange={(e) => void changeAutoAccept(e.currentTarget.value as "off" | "10mb" | "50mb" | "always")}
+              >
+                <option value="off">Off — ask me (recommended)</option>
+                <option value="10mb">Under 10 MB</option>
+                <option value="50mb">Under 50 MB</option>
+                <option value="always">Always</option>
+              </select>
+            </div>
+            <p class="muted tabular">
+              App data store: {formatBytes(store.storageStats.blobs_bytes)} · Temp previews: {formatBytes(store.storageStats.preview_cache_bytes)} (auto-cleaned after 24h)
+            </p>
+            {#if !store.isAndroid}
+              <button type="button" class="btn-secondary full-btn" disabled={clearingCache} onclick={clearCache}>
+                {clearingCache ? "Clearing…" : `Clear Preview Cache (${formatBytes(store.storageStats.preview_cache_bytes)})`}
+              </button>
+            {/if}
           </div>
         </section>
 
         <!-- Background & Notifications -->
         <section>
-          <h3>{store.isAndroid ? "Battery & Storage" : "Background & Notifications"}</h3>
+          <h3>{store.isAndroid ? "Battery & Background" : "Background & Notifications"}</h3>
           {#if store.isAndroid}
             <div class="stack-col">
+              {#if store.batteryStatus}
+                <div class="batt-status tabular">
+                  <span>Battery Saver: <strong>{store.batteryStatus.powerSaveMode ? "ON" : "OFF"}</strong></span>
+                  <span>· App: <strong>{store.batteryStatus.ignoringOptimizations ? "Unrestricted" : "Restricted"}</strong></span>
+                </div>
+              {/if}
+              <p class="muted">
+                <strong>Battery Safe (default):</strong> 0% background drain — queued messages arrive instantly when you open Super Send.
+              </p>
+              <label class="toggle-row">
+                <span>Sync while charging on Wi-Fi (battery safe)</span>
+                <input
+                  type="checkbox"
+                  checked={store.chargingSync}
+                  disabled={togglingChargingSync}
+                  onchange={(e) => void toggleChargingSync(e.currentTarget.checked)}
+                />
+              </label>
+              <label class="toggle-row">
+                <span>Stay connected in background (uses more battery)</span>
+                <input
+                  type="checkbox"
+                  checked={bgListenEnabled}
+                  disabled={togglingBgListen}
+                  onchange={(e) => void toggleBgListen(e.currentTarget.checked)}
+                />
+              </label>
               <button type="button" class="btn-secondary full-btn" onclick={openBattery}>
                 <Icon name="shield" size={14} />
                 Allow Unrestricted Battery
@@ -432,7 +534,7 @@
               </div>
               <div class="grid-3">
                 <input type="text" bind:value={otaVerName} placeholder="1.0.0" aria-label="Version name" />
-                <input type="text" class="tabular" bind:value={otaVerCode} placeholder="1008" aria-label="Version code" />
+                <input type="text" class="tabular" bind:value={otaVerCode} placeholder="1009" aria-label="Version code" />
                 <select bind:value={otaAbi} aria-label="ABI">
                   <option value="arm64-v8a">arm64-v8a</option>
                   <option value="universal">universal</option>
@@ -711,6 +813,31 @@
   }
 
   .btn-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .policy-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-top: 4px;
+    border-top: 1px solid var(--border);
+  }
+
+  .policy-row label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+  }
+
+  .batt-status {
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    font-size: 12px;
     display: flex;
     flex-wrap: wrap;
     gap: 6px;

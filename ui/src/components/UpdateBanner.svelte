@@ -2,9 +2,15 @@
   import Icon from "./Icon.svelte";
   import { store } from "../lib/store.svelte";
   import { api } from "../lib/api";
-  import { formatBytes } from "../lib/format";
+  import { formatBytes, formatMbps } from "../lib/format";
 
   const offer = $derived(store.pendingUpdate);
+  const prog = $derived(offer ? store.transfers[`update:${offer.blake3_hash}`] : null);
+  const pct = $derived(
+    offer && prog && offer.size_bytes > 0
+      ? Math.min(100, Math.round((prog.bytes_done / offer.size_bytes) * 100))
+      : 0,
+  );
 </script>
 
 {#if offer}
@@ -16,11 +22,20 @@
       <div class="copy">
         <strong>Update {offer.version_name} ready</strong>
         <span class="tabular">
-          {formatBytes(offer.size_bytes)} · Direct from your paired laptop
-          {#if store.updateStatus}
-            · {store.updateStatus}
+          {#if prog}
+            {formatBytes(prog.bytes_done)} / {formatBytes(offer.size_bytes)} · {pct}% · {formatMbps(prog.speed_bps)}
+          {:else}
+            {formatBytes(offer.size_bytes)} · Direct from your paired laptop
+            {#if store.updateStatus}
+              · {store.updateStatus}
+            {/if}
           {/if}
         </span>
+        {#if prog && offer.size_bytes > 0}
+          <div class="ota-track" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+            <div class="ota-fill" style="width: {pct}%;"></div>
+          </div>
+        {/if}
       </div>
     </div>
 
@@ -99,6 +114,23 @@
   .copy span {
     font-size: 11.5px;
     color: var(--ink-secondary);
+  }
+
+  .ota-track {
+    margin-top: 5px;
+    width: 100%;
+    min-width: 180px;
+    height: 5px;
+    border-radius: 99px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+
+  .ota-fill {
+    height: 100%;
+    background: var(--accent);
+    transition: width 120ms linear;
   }
 
   .actions {

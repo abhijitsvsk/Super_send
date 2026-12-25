@@ -17,6 +17,15 @@ pub struct AttachmentRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerChatSummary {
+    pub peer_id: String,
+    pub last_body: String,
+    pub last_kind: String,
+    pub last_file_name: Option<String>,
+    pub last_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageRecord {
     pub id: String,
     pub peer_id: String,
@@ -618,6 +627,33 @@ impl Database {
         .fetch_all(self.pool())
         .await?;
         self.hydrate_messages(rows).await
+    }
+
+    /// Returns the latest message preview for each peer conversation in one fast query.
+    pub async fn get_peer_summaries(&self) -> Result<Vec<PeerChatSummary>> {
+        let rows: Vec<(String, String, String, Option<String>, i64)> = sqlx::query_as(
+            "SELECT m.peer_id, m.body, m.kind,
+                    (SELECT a.file_name FROM attachments a WHERE a.message_id = m.id ORDER BY a.created_at ASC LIMIT 1) AS file_name,
+                    m.created_at
+             FROM messages m
+             INNER JOIN (
+                 SELECT peer_id, MAX(created_at * 100000 + seq) AS rank_key
+                 FROM messages
+                 GROUP BY peer_id
+             ) latest ON m.peer_id = latest.peer_id AND (m.created_at * 100000 + m.seq) = latest.rank_key",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(peer_id, last_body, last_kind, last_file_name, last_at)| PeerChatSummary {
+                peer_id,
+                last_body,
+                last_kind,
+                last_file_name,
+                last_at,
+            })
+            .collect())
     }
 
     pub async fn delete_message(&self, message_id: &str) -> Result<()> {

@@ -1,14 +1,20 @@
 package dev.localinbox.app
 
+import android.Manifest
 import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -18,6 +24,8 @@ import android.util.Base64
 import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
 import app.tauri.annotation.ActivityCallback
@@ -96,6 +104,23 @@ class ExportJsonArgs {
   var content: String? = null
 }
 
+@InvokeArg
+class BackgroundListenArgs {
+  var enabled: Boolean = false
+}
+
+@InvokeArg
+class NotifyMessageArgs {
+  var title: String? = null
+  var body: String? = null
+  var peerId: String? = null
+}
+
+@InvokeArg
+class ChargingSyncArgs {
+  var enabled: Boolean = false
+}
+
 @TauriPlugin
 class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
   @Volatile
@@ -119,6 +144,37 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Volatile
     private var activeWebView: WeakReference<WebView>? = null
+
+    @Volatile
+    private var pendingOpenPeerId: String? = null
+
+    fun setPendingOpenPeer(peerId: String?) {
+      if (peerId.isNullOrBlank()) return
+      pendingOpenPeerId = peerId
+      val wv = activeWebView?.get() ?: return
+      val safe = peerId.replace("\\", "\\\\").replace("'", "\\'")
+      wv.post {
+        try {
+          wv.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('supersend-open-peer', { detail: { peerId: '$safe' } }));",
+            null
+          )
+        } catch (_: Throwable) {
+          // Ignore if WebView is shutting down.
+        }
+      }
+    }
+
+    fun nudgeSyncIfAlive() {
+      val wv = activeWebView?.get() ?: return
+      wv.post {
+        try {
+          wv.evaluateJavascript("window.dispatchEvent(new CustomEvent('supersend-charging-sync'));", null)
+        } catch (_: Throwable) {
+          // Ignore if WebView is shutting down.
+        }
+      }
+    }
 
     fun reportInstallStatus(status: String, message: String) {
       val wv = activeWebView?.get() ?: return
@@ -271,10 +327,14 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
   override fun load(webView: WebView) {
     activeWebView = WeakReference(webView)
     stageIntent(activity, activity.intent)
+    activity.intent?.getStringExtra("open_peer_id")?.let { pid ->
+      setPendingOpenPeer(pid)
+      activity.intent?.removeExtra("open_peer_id")
+    }
     if (activity.intent?.action == Intent.ACTION_SEND || activity.intent?.action == Intent.ACTION_SEND_MULTIPLE) {
       activity.intent = Intent(Intent.ACTION_MAIN)
     }
-    // Clear stale downloaded update APKs and >24h leftover shared_incoming staging copies.
+    // Clear stale downloaded update APKs and >24h leftover shared_incoming / preview_cache copies.
     stagingExecutor.execute {
       try {
         val ctx = activity.applicationContext
@@ -282,10 +342,18 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
         if (updatesDir.exists()) {
           updatesDir.deleteRecursively()
         }
+        val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
         val stagingDir = File(ctx.filesDir, "shared_incoming")
         if (stagingDir.exists()) {
-          val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
           stagingDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.lastModified() < cutoff) {
+              f.delete()
+            }
+          }
+        }
+        val previewDir = File(ctx.cacheDir, "preview_cache")
+        if (previewDir.exists()) {
+          previewDir.listFiles()?.forEach { f ->
             if (f.isFile && f.lastModified() < cutoff) {
               f.delete()
             }
@@ -299,8 +367,60 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
 
   override fun onNewIntent(intent: Intent) {
     stageIntent(activity, intent)
+    intent.getStringExtra("open_peer_id")?.let { pid ->
+      setPendingOpenPeer(pid)
+      intent.removeExtra("open_peer_id")
+    }
     if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
       activity.intent = Intent(Intent.ACTION_MAIN)
+    }
+  }
+
+  @Command
+  fun takePendingOpenPeer(invoke: Invoke) {
+    val pid = pendingOpenPeerId
+    pendingOpenPeerId = null
+    invoke.resolve(JSObject().apply {
+      put("peerId", pid)
+    })
+  }
+
+  @Command
+  fun getBatteryStatus(invoke: Invoke) {
+    try {
+      val ctx = activity.applicationContext
+      val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+      val powerSaveMode = pm?.isPowerSaveMode ?: false
+      val ignoringOptimizations = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        pm?.isIgnoringBatteryOptimizations(ctx.packageName) ?: true
+      } else {
+        true
+      }
+      val battIntent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+      val status = battIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+      val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+      invoke.resolve(JSObject().apply {
+        put("powerSaveMode", powerSaveMode)
+        put("ignoringOptimizations", ignoringOptimizations)
+        put("isCharging", isCharging)
+      })
+    } catch (t: Throwable) {
+      invoke.resolve(JSObject().apply {
+        put("powerSaveMode", false)
+        put("ignoringOptimizations", false)
+        put("isCharging", false)
+      })
+    }
+  }
+
+  @Command
+  fun scheduleChargingSync(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(ChargingSyncArgs::class.java)
+      ChargingSyncJobService.schedule(activity.applicationContext, args.enabled)
+      invoke.resolve(JSObject().apply { put("ok", true) })
+    } catch (t: Throwable) {
+      invoke.reject("Charging sync error: ${t.message ?: t.javaClass.simpleName}")
     }
   }
 
@@ -309,6 +429,7 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
     stagingExecutor.execute {
       val ctx = activity.applicationContext
       val total = dirSizeBytes(File(ctx.cacheDir, "updates")) +
+        dirSizeBytes(File(ctx.cacheDir, "preview_cache")) +
         dirSizeBytes(File(ctx.filesDir, "shared_incoming"))
       invoke.resolve(JSObject().apply { put("bytes", total) })
     }
@@ -324,6 +445,11 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
         freed += dirSizeBytes(updatesDir)
         updatesDir.deleteRecursively()
       }
+      val previewDir = File(ctx.cacheDir, "preview_cache")
+      if (previewDir.exists()) {
+        freed += dirSizeBytes(previewDir)
+        previewDir.deleteRecursively()
+      }
       val stagingDir = File(ctx.filesDir, "shared_incoming")
       if (stagingDir.exists()) {
         val cutoff = System.currentTimeMillis() - 5_000L
@@ -335,6 +461,78 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
         }
       }
       invoke.resolve(JSObject().apply { put("bytesFreed", freed) })
+    }
+  }
+
+  @Command
+  fun setBackgroundListen(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(BackgroundListenArgs::class.java)
+      TransferForegroundService.setBackgroundListen(activity.applicationContext, args.enabled)
+      invoke.resolve(JSObject().apply { put("ok", true) })
+    } catch (t: Throwable) {
+      invoke.reject("Background listen update failed: ${t.message ?: t.javaClass.simpleName}")
+    }
+  }
+
+  @Command
+  fun showIncomingNotification(invoke: Invoke) {
+    try {
+      if (MainActivity.isForeground) {
+        invoke.resolve(JSObject().apply { put("ok", true) })
+        return
+      }
+      val ctx = activity.applicationContext
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+      ) {
+        invoke.resolve(JSObject().apply { put("ok", false) })
+        return
+      }
+      val args = invoke.parseArgs(NotifyMessageArgs::class.java)
+      val title = args.title?.takeIf { it.isNotBlank() } ?: "Super Send"
+      val body = args.body?.takeIf { it.isNotBlank() } ?: "New encrypted message"
+      val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        ?: run {
+          invoke.resolve(JSObject().apply { put("ok", false) })
+          return
+        }
+      val channelId = "localinbox_messages"
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val channel = NotificationChannel(
+          channelId,
+          "Incoming Messages & Files",
+          NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+          description = "Notifies when paired devices send messages or files"
+        }
+        nm.createNotificationChannel(channel)
+      }
+      val openIntent = Intent(ctx, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        if (!args.peerId.isNullOrBlank()) {
+          putExtra("open_peer_id", args.peerId)
+        }
+      }
+      val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+      val reqCode = ((args.peerId ?: title).hashCode() and 0x0fffffff) + 4202
+      val pi = PendingIntent.getActivity(ctx, reqCode, openIntent, pendingFlags)
+      val notifId = ((args.peerId ?: title).hashCode() and 0x0fffffff) + 5000
+      val notif = NotificationCompat.Builder(ctx, channelId)
+        .setSmallIcon(android.R.drawable.stat_notify_chat)
+        .setContentTitle(title)
+        .setContentText(body)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+        .setAutoCancel(true)
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+        .setContentIntent(pi)
+        .build()
+      nm.notify(notifId, notif)
+      invoke.resolve(JSObject().apply { put("ok", true) })
+    } catch (t: Throwable) {
+      invoke.resolve(JSObject().apply { put("ok", false) })
     }
   }
 

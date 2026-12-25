@@ -31,25 +31,61 @@ class TransferForegroundService : Service() {
     private const val ACTION_START_OR_UPDATE = "dev.localinbox.action.TRANSFER_START"
     private const val EXTRA_COUNT = "active_count"
     private const val EXTRA_LABEL = "label"
+    private const val EXTRA_KEEP_ALIVE = "keep_alive"
     private const val WAKE_LOCK_TIMEOUT_MS = 30L * 60L * 1000L
 
     private val stateLock = Any()
     private var shouldRun = false
+    private var keepAlive = false
     private var pendingStart = false
     private var isForeground = false
     private var latestCount = 0
     private var latestLabel: String? = null
 
+    fun setBackgroundListen(context: Context, enabled: Boolean) {
+      val dispatch: Boolean
+      val activeNow: Int
+      val labelNow: String?
+      synchronized(stateLock) {
+        keepAlive = enabled
+        shouldRun = enabled || latestCount > 0
+        activeNow = latestCount
+        labelNow = latestLabel
+        dispatch = shouldRun && !pendingStart
+        if (dispatch && !isForeground) {
+          pendingStart = true
+        }
+      }
+      if (dispatch) {
+        dispatchStart(context, activeNow, labelNow, enabled)
+      } else if (!enabled) {
+        stopIfIdle(context)
+      }
+    }
+
     fun startOrUpdate(context: Context, activeCount: Int, label: String?) {
       if (activeCount <= 0) {
-        stop(context)
+        val stayAlive: Boolean
+        synchronized(stateLock) {
+          latestCount = 0
+          latestLabel = null
+          shouldRun = keepAlive
+          stayAlive = keepAlive
+        }
+        if (stayAlive) {
+          dispatchStart(context, 0, null, true)
+        } else {
+          stopIfIdle(context)
+        }
         return
       }
       val shouldDispatchStart: Boolean
+      val keepAliveNow: Boolean
       synchronized(stateLock) {
         shouldRun = true
         latestCount = activeCount
         latestLabel = label
+        keepAliveNow = keepAlive
         shouldDispatchStart = !pendingStart
         if (!isForeground) {
           pendingStart = true
@@ -58,10 +94,15 @@ class TransferForegroundService : Service() {
       if (!shouldDispatchStart) {
         return
       }
+      dispatchStart(context, activeCount, label, keepAliveNow)
+    }
+
+    private fun dispatchStart(context: Context, activeCount: Int, label: String?, keepAliveNow: Boolean) {
       val intent = Intent(context, TransferForegroundService::class.java).apply {
         action = ACTION_START_OR_UPDATE
         putExtra(EXTRA_COUNT, activeCount)
         putExtra(EXTRA_LABEL, label)
+        putExtra(EXTRA_KEEP_ALIVE, keepAliveNow)
       }
       try {
         ContextCompat.startForegroundService(context, intent)
@@ -78,14 +119,20 @@ class TransferForegroundService : Service() {
     }
 
     fun stop(context: Context) {
-      val callStopService: Boolean
       synchronized(stateLock) {
-        shouldRun = false
         latestCount = 0
         latestLabel = null
+        shouldRun = keepAlive
+      }
+      stopIfIdle(context)
+    }
+
+    private fun stopIfIdle(context: Context) {
+      val callStopService: Boolean
+      synchronized(stateLock) {
         // Never call stopService() while a startForegroundService() transition is in flight;
         // onStartCommand() will satisfy startForeground() first and immediately stopSelf().
-        callStopService = !pendingStart && isForeground
+        callStopService = !shouldRun && !pendingStart && isForeground
       }
       if (callStopService) {
         try {
@@ -94,6 +141,46 @@ class TransferForegroundService : Service() {
           // Ignore if service was not running.
         }
       }
+    }
+
+    private fun buildStaticNotification(
+      context: Context,
+      activeCount: Int,
+      label: String?,
+      keepAliveNow: Boolean
+    ): Notification {
+      val openIntent = Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+      }
+      val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+      val pi = PendingIntent.getActivity(context, 0, openIntent, pendingFlags)
+
+      val subtitle = when {
+        activeCount > 1 && !label.isNullOrBlank() -> "$activeCount active transfers ($label)"
+        activeCount > 0 && !label.isNullOrBlank() -> "Transferring ($label)"
+        activeCount > 1 -> "$activeCount active transfers"
+        activeCount == 1 -> "Local transfer in progress"
+        keepAliveNow -> "Listening on local Wi-Fi"
+        else -> "Local transfer in progress"
+      }
+
+      val icon = if (activeCount > 0) {
+        android.R.drawable.stat_sys_download
+      } else {
+        android.R.drawable.stat_notify_sync_noanim
+      }
+
+      return NotificationCompat.Builder(context, CHANNEL_ID)
+        .setSmallIcon(icon)
+        .setContentTitle("Super Send")
+        .setContentText(subtitle)
+        .setOngoing(true)
+        .setSilent(true)
+        .setPriority(NotificationCompat.PRIORITY_LOW)
+        .setCategory(if (activeCount > 0) NotificationCompat.CATEGORY_PROGRESS else NotificationCompat.CATEGORY_SERVICE)
+        .setContentIntent(pi)
+        .build()
     }
   }
 
@@ -110,13 +197,15 @@ class TransferForegroundService : Service() {
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     val count: Int
     val label: String?
+    val keepAliveNow: Boolean
     synchronized(stateLock) {
-      count = if (latestCount > 0) latestCount else (intent?.getIntExtra(EXTRA_COUNT, 1) ?: 1)
+      count = if (latestCount > 0) latestCount else (intent?.getIntExtra(EXTRA_COUNT, 0) ?: 0)
       label = latestLabel ?: intent?.getStringExtra(EXTRA_LABEL)
+      keepAliveNow = keepAlive || (intent?.getBooleanExtra(EXTRA_KEEP_ALIVE, false) ?: false)
     }
 
     // Always satisfy startForeground() first to uphold Android 8-15+ FGS start contract.
-    val notification = buildNotification(count, label)
+    val notification = buildStaticNotification(this, count, label, keepAliveNow)
     val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
     } else {
@@ -138,10 +227,12 @@ class TransferForegroundService : Service() {
     }
 
     val keepRunning: Boolean
+    val holdWakeLock: Boolean
     synchronized(stateLock) {
       pendingStart = false
       isForeground = true
-      keepRunning = shouldRun && latestCount > 0
+      keepRunning = shouldRun && (latestCount > 0 || keepAlive)
+      holdWakeLock = latestCount > 0
       if (!keepRunning) {
         isForeground = false
       }
@@ -153,8 +244,8 @@ class TransferForegroundService : Service() {
       return START_NOT_STICKY
     }
 
-    acquireLocks()
-    return START_NOT_STICKY
+    acquireLocks(holdWakeLock)
+    return if (keepAliveNow) START_STICKY else START_NOT_STICKY
   }
 
   override fun onTimeout(startId: Int) {
@@ -185,21 +276,33 @@ class TransferForegroundService : Service() {
     }
   }
 
-  private fun acquireLocks() {
-    try {
-      if (wakeLock == null) {
-        val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "localinbox:transfer")?.apply {
-          setReferenceCounted(false)
+  private fun acquireLocks(holdWakeLock: Boolean) {
+    if (holdWakeLock) {
+      try {
+        if (wakeLock == null) {
+          val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+          wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "localinbox:transfer")?.apply {
+            setReferenceCounted(false)
+          }
         }
-      }
-      wakeLock?.let {
-        if (!it.isHeld) {
-          it.acquire(WAKE_LOCK_TIMEOUT_MS)
+        wakeLock?.let {
+          if (!it.isHeld) {
+            it.acquire(WAKE_LOCK_TIMEOUT_MS)
+          }
         }
+      } catch (_: Throwable) {
+        // Best-effort lock acquisition.
       }
-    } catch (_: Throwable) {
-      // Best-effort lock acquisition.
+    } else {
+      try {
+        wakeLock?.let {
+          if (it.isHeld) it.release()
+        }
+      } catch (_: Throwable) {
+        // Ignore release errors.
+      } finally {
+        wakeLock = null
+      }
     }
 
     try {
@@ -260,32 +363,5 @@ class TransferForegroundService : Service() {
       }
       nm.createNotificationChannel(channel)
     }
-  }
-
-  private fun buildNotification(activeCount: Int, label: String?): Notification {
-    val openIntent = Intent(this, MainActivity::class.java).apply {
-      flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-    }
-    val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
-    val pi = PendingIntent.getActivity(this, 0, openIntent, pendingFlags)
-
-    val subtitle = when {
-      !label.isNullOrBlank() && activeCount > 1 -> "$activeCount active transfers ($label)"
-      !label.isNullOrBlank() -> "Transferring ($label)"
-      activeCount > 1 -> "$activeCount active transfers"
-      else -> "Local transfer in progress"
-    }
-
-    return NotificationCompat.Builder(this, CHANNEL_ID)
-      .setSmallIcon(android.R.drawable.stat_sys_download)
-      .setContentTitle("Super Send")
-      .setContentText(subtitle)
-      .setOngoing(true)
-      .setSilent(true)
-      .setPriority(NotificationCompat.PRIORITY_LOW)
-      .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-      .setContentIntent(pi)
-      .build()
   }
 }

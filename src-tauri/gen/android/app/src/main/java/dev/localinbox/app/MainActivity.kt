@@ -15,6 +15,12 @@ import androidx.core.view.WindowInsetsCompat
 import android.view.View
 
 class MainActivity : TauriActivity() {
+  companion object {
+    @Volatile
+    var isForeground: Boolean = false
+      private set
+  }
+
   private var multicastLock: WifiManager.MulticastLock? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -53,6 +59,7 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    isForeground = true
     try {
       val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
       if (wifi != null && multicastLock == null) {
@@ -67,6 +74,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onPause() {
+    isForeground = false
     super.onPause()
     try {
       multicastLock?.let {
