@@ -21,6 +21,10 @@ pub enum InboxEvent {
         peer_id: String,
         kind: String,
     },
+    MessageDelivered {
+        message_id: String,
+        peer_id: String,
+    },
     TransferProgress {
         transfer_id: String,
         attachment_id: String,

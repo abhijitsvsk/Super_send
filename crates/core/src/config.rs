@@ -5,6 +5,10 @@ use std::path::PathBuf;
 /// Falls back to an ephemeral port (`0`) automatically if already bound.
 pub const DEFAULT_LISTEN_PORT: u16 = 42424;
 
+/// Dedicated local-only UDP broadcast beacon port (Ed25519-signed discovery pings).
+/// Survives Wi-Fi extenders & OEM Android ROMs that drop mDNS multicast (`224.0.0.251:5353`).
+pub const DEFAULT_BEACON_PORT: u16 = 42425;
+
 /// Congestion control algorithm for QUIC transport.
 ///
 /// Defaults to `Bbr3` on **both** desktop and Android to avoid the severe

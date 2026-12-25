@@ -156,6 +156,9 @@ class AppStore {
       }
     });
     const recheckInstallPerm = () => {
+      if (this.ready) {
+        void api.pokeDiscovery().catch(() => {});
+      }
       if (!this.needsInstallPerm || !this.pendingUpdate) return;
       void api
         .canInstallUpdates()
@@ -464,6 +467,13 @@ class AppStore {
           this.toast(`New message from ${p?.display_name ?? "paired device"}`, "info", 2600);
         }
         void this.refreshPeers();
+        break;
+      case "message_delivered":
+        if (ev.peer_id === this.activePeerId) {
+          this.messages = this.messages.map((m) =>
+            m.id === ev.message_id ? { ...m, delivery_state: "delivered" } : m,
+          );
+        }
         break;
       case "transfer_progress":
         this.transfers = {

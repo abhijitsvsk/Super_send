@@ -8,6 +8,7 @@
     platformLabel,
     shortNodeId,
   } from "../lib/format";
+  import type { PeerDiagnostics } from "../lib/types";
 
   const peer = $derived(
     store.profilePeerId
@@ -20,12 +21,14 @@
   let addrDraft = $state("");
   let savingName = $state(false);
   let savingAddr = $state(false);
+  let diagnosing = $state(false);
+  let diag = $state<PeerDiagnostics | null>(null);
   let confirmUnpair = $state(false);
 
   // Desktop -> Android local OTA push state
   let otaApkPath = $state("");
   let otaVerName = $state("1.0.0");
-  let otaVerCode = $state("1004");
+  let otaVerCode = $state("1006");
   let otaAbi = $state("arm64-v8a");
   let otaSending = $state(false);
 
@@ -35,9 +38,11 @@
       lastPeerId = peer.node_id;
       nameDraft = peer.display_name;
       addrDraft = peer.last_addrs[0] ?? "";
+      diag = null;
       confirmUnpair = false;
     } else if (!peer) {
       lastPeerId = "";
+      diag = null;
       confirmUnpair = false;
     }
   });
@@ -79,6 +84,21 @@
     if (!peer) return;
     await api.copyText(peer.node_id);
     store.toast("Device ID copied", "success", 1800);
+  }
+
+  async function runDiagnostics() {
+    if (!peer) return;
+    diagnosing = true;
+    try {
+      diag = await api.diagnosePeer(peer.node_id);
+      if (diag.direct_connect_ok) {
+        await store.refreshPeers();
+      }
+    } catch (e) {
+      store.toast(`Diagnostics failed: ${String(e)}`, "error", 4000);
+    } finally {
+      diagnosing = false;
+    }
   }
 
   async function jumpToTab(tab: "links" | "files" | "media") {
@@ -256,6 +276,34 @@
                 Sync
               </button>
             </div>
+          </div>
+
+          <div class="diag-block">
+            <button
+              type="button"
+              class="btn-secondary full-btn"
+              disabled={diagnosing}
+              onclick={runDiagnostics}
+            >
+              <Icon name="refresh" size={14} />
+              {diagnosing ? "Testing connection…" : "Test Connection"}
+            </button>
+            {#if diag}
+              <div class="diag-card {diag.direct_connect_ok ? 'ok' : 'bad'} tabular">
+                <strong>{diag.direct_connect_ok ? "Connected" : "Unreachable"}</strong>
+                <p>{diag.summary}</p>
+                <div class="diag-meta">
+                  <span>Beacon: {diag.last_beacon_addr ?? (diag.beacon_listening ? "listening" : "busy")}</span>
+                  <span>mDNS: {diag.mdns_active ? "on" : "off"}</span>
+                  <span>Queued: {diag.queued_count}</span>
+                </div>
+                {#if diag.local_addrs.length}
+                  <div class="diag-meta">
+                    <span>This device: {diag.local_addrs[0]}</span>
+                  </div>
+                {/if}
+              </div>
+            {/if}
           </div>
         </section>
 
@@ -545,6 +593,43 @@
   }
   .addr-block label {
     font-size: 12px;
+    color: var(--ink-muted);
+  }
+
+  .diag-block {
+    margin-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .diag-card {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 2px solid var(--border);
+    background: var(--bg-canvas);
+    font-size: 12.5px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .diag-card.ok {
+    border-color: var(--status-online);
+  }
+  .diag-card.bad {
+    border-color: var(--status-error);
+    background: var(--status-error-bg);
+  }
+  .diag-card p {
+    margin: 0;
+    line-height: 1.4;
+    color: var(--ink-secondary);
+  }
+  .diag-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 11.5px;
     color: var(--ink-muted);
   }
 

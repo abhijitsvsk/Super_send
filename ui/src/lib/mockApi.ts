@@ -6,6 +6,7 @@ import type {
   InboxEvent,
   MessageRecord,
   PairResult,
+  PeerDiagnostics,
   PeerRecord,
   PendingUpdateOffer,
   SharedItem,
@@ -226,6 +227,20 @@ export const mockApi = {
   renamePeer: async () => {},
   unpairPeer: async () => {},
   isPeerOnline: async (peerId: string) => peerId === "phone-pixel-demo-002",
+  pokeDiscovery: async () => {},
+  diagnosePeer: async (peerId: string): Promise<PeerDiagnostics> => ({
+    peer_id: peerId,
+    local_addrs: ["192.168.1.21:42424"],
+    gateways: ["192.168.1.1"],
+    cached_addrs: ["192.168.1.42:42424"],
+    last_beacon_addr: "192.168.1.42:42424",
+    beacon_listening: true,
+    mdns_active: true,
+    direct_connect_ok: true,
+    connected_addr: "192.168.1.42:42424",
+    queued_count: 0,
+    summary: "Connected directly at 192.168.1.42:42424.",
+  }),
   getPairingTicket: async () =>
     "localinbox://pair/eyJub2RlX2lkIjoibGFwdG9wLXdpbi1kZW1vLTAwMSIsImFkZHIiOiIxOTIuMTY4LjEuMjE6NDI0MjQiLCJub25jZSI6ImRlbW8xMjM0NTY3OCJ9",
   pairWithTicket: async (): Promise<PairResult> => ({

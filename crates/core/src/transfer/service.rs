@@ -1,4 +1,4 @@
-use crate::config::CoreConfig;
+use crate::config::{CoreConfig, DEFAULT_BEACON_PORT, DEFAULT_LISTEN_PORT};
 use crate::db::messages::{classify_kind, extract_urls, AttachmentRecord, MessageRecord};
 use crate::db::peers::PeerRecord;
 use crate::db::transfers::TransferRecord;
@@ -6,7 +6,11 @@ use crate::db::Database;
 use crate::error::{InboxError, Result};
 use crate::net::blob_access::BlobAccessController;
 use crate::net::endpoint::bind_local_only_endpoint;
-use crate::net::hotspot::is_local_ip;
+use crate::net::hotspot::{detect_default_gateways, is_local_ip};
+use crate::net::lan_beacon::{
+    bind_beacon_socket, broadcast_targets, build_signed_beacon, now_unix_secs, verify_beacon,
+    MAX_BEACON_BYTES,
+};
 use crate::net::pairing::{derive_sas_code, PairingTicket};
 use crate::net::sync_proto::{read_frame, write_frame, AttachmentMeta, SyncFrame, SYNC_ALPN};
 use crate::security::keys::{load_or_create_file_key, load_or_create_secret_key};
@@ -30,16 +34,35 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
-use tokio::sync::broadcast;
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, Notify};
 use ulid::Ulid;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PeerDiagnostics {
+    pub peer_id: String,
+    pub local_addrs: Vec<String>,
+    pub gateways: Vec<String>,
+    pub cached_addrs: Vec<String>,
+    pub last_beacon_addr: Option<String>,
+    pub beacon_listening: bool,
+    pub mdns_active: bool,
+    pub direct_connect_ok: bool,
+    pub connected_addr: Option<String>,
+    pub queued_count: usize,
+    pub summary: String,
+}
 
 pub const MAX_UPDATE_APK_BYTES: u64 = 250 * 1024 * 1024;
 
 pub fn is_supported_update_abi(abi: &str) -> bool {
     matches!(abi, "arm64-v8a" | "universal")
+}
+
+fn config_enable_beacon(cfg: &CoreConfig) -> bool {
+    cfg.enable_mdns
 }
 
 fn sanitize_kind(raw: &str) -> String {
@@ -68,6 +91,11 @@ struct Inner {
     events: broadcast::Sender<InboxEvent>,
     /// Authoritative non-lossy count of currently active send/receive transfers.
     active_transfer_count: Arc<AtomicUsize>,
+    /// Wakes the LAN broadcast beacon loop immediately on send/resume/diagnose.
+    beacon_poke: Arc<Notify>,
+    beacon_listening: Arc<AtomicBool>,
+    mdns_active: bool,
+    last_beacon_addrs: Arc<Mutex<HashMap<String, (SocketAddr, Instant)>>>,
     /// Single-use active pairing nonces -> unix expiry seconds.
     /// Prevents unsolicited LAN devices from auto-trusting themselves.
     active_pairing_nonces: Arc<Mutex<HashMap<String, i64>>>,
@@ -105,6 +133,7 @@ impl InboxService {
             .map_err(|e| InboxError::Transfer(format!("failed to load FsStore: {e}")))?;
         let blob_access = BlobAccessController::default();
 
+        let beacon_secret_key = secret_key.clone();
         let (endpoint, memory_lookup, mdns) = bind_local_only_endpoint(
             secret_key,
             config.congestion_mode,
@@ -129,6 +158,11 @@ impl InboxService {
 
         let (events, _) = broadcast::channel(256);
         let active_transfer_count = Arc::new(AtomicUsize::new(0));
+        let beacon_poke = Arc::new(Notify::new());
+        let beacon_listening = Arc::new(AtomicBool::new(false));
+        let mdns_active = mdns.is_some();
+        let last_beacon_addrs: Arc<Mutex<HashMap<String, (SocketAddr, Instant)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let active_pairing_nonces = Arc::new(Mutex::new(HashMap::new()));
 
         let display_name = Arc::new(std::sync::RwLock::new(initial_name));
@@ -172,6 +206,10 @@ impl InboxService {
                 _mdns: mdns.clone(),
                 events,
                 active_transfer_count,
+                beacon_poke: beacon_poke.clone(),
+                beacon_listening: beacon_listening.clone(),
+                mdns_active,
+                last_beacon_addrs: last_beacon_addrs.clone(),
                 active_pairing_nonces,
                 bg_tasks: Mutex::new(Vec::new()),
             }),
@@ -210,22 +248,101 @@ impl InboxService {
             svc.inner.bg_tasks.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
         }
 
-        // 2. Periodically retry queued outgoing messages so hotspot<->Wi-Fi transitions recover automatically.
+        // 2. Periodically retry queued outgoing messages & poke LAN beacon so hotspot<->Wi-Fi transitions recover automatically.
         {
             let svc_retry = svc.clone();
             let handle = tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(8));
+                let mut tick = tokio::time::interval(Duration::from_secs(6));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
                     let Ok(peers) = svc_retry.inner.db.list_trusted_peers().await else {
                         continue;
                     };
+                    let mut had_queued = false;
                     for peer in peers {
                         if let Ok(queued) = svc_retry.inner.db.list_queued_messages(&peer.node_id, 20).await {
                             if !queued.is_empty() {
+                                had_queued = true;
                                 let _ = svc_retry.flush_queued_messages(&peer.node_id).await;
                             }
+                        }
+                    }
+                    if had_queued {
+                        svc_retry.poke_discovery();
+                    }
+                }
+            });
+            svc.inner.bg_tasks.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
+        }
+
+        // 3. Ed25519-signed local-only UDP LAN broadcast beacon (survives Wi-Fi extenders blocking mDNS).
+        if config_enable_beacon(&svc.inner.config) {
+            let svc_beacon = svc.clone();
+            let local_id = svc.node_id();
+            let bound_listen_port = svc
+                .inner
+                .endpoint
+                .bound_sockets()
+                .iter()
+                .find(|sa| sa.is_ipv4())
+                .map(|sa| sa.port())
+                .unwrap_or(DEFAULT_LISTEN_PORT);
+
+            let handle = tokio::spawn(async move {
+                let Ok((sock, listening)) = bind_beacon_socket(DEFAULT_BEACON_PORT).await else {
+                    tracing::warn!("failed to bind UDP LAN discovery beacon socket");
+                    return;
+                };
+                svc_beacon
+                    .inner
+                    .beacon_listening
+                    .store(listening, Ordering::SeqCst);
+                let mut send_tick = tokio::time::interval(Duration::from_secs(4));
+                send_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut recv_buf = [0u8; MAX_BEACON_BYTES + 16];
+
+                loop {
+                    let send_now = async {
+                        let raw = build_signed_beacon(
+                            &beacon_secret_key,
+                            bound_listen_port,
+                            now_unix_secs(),
+                        );
+                        let local_addrs = svc_beacon.local_addrs();
+                        let gateways = tokio::task::spawn_blocking(detect_default_gateways)
+                            .await
+                            .unwrap_or_default();
+                        for target in broadcast_targets(&local_addrs, &gateways) {
+                            let _ = sock.send_to(&raw, target).await;
+                        }
+                    };
+
+                    if listening {
+                        tokio::select! {
+                            _ = send_tick.tick() => {
+                                send_now.await;
+                            }
+                            _ = svc_beacon.inner.beacon_poke.notified() => {
+                                send_now.await;
+                            }
+                            res = sock.recv_from(&mut recv_buf) => {
+                                if let Ok((n, src)) = res {
+                                    if let Some((remote_id, remote_sa)) = verify_beacon(
+                                        &recv_buf[..n],
+                                        src.ip(),
+                                        now_unix_secs(),
+                                        &local_id,
+                                    ) {
+                                        svc_beacon.handle_discovered_peer(remote_id, remote_sa, "beacon").await;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        tokio::select! {
+                            _ = send_tick.tick() => send_now.await,
+                            _ = svc_beacon.inner.beacon_poke.notified() => send_now.await,
                         }
                     }
                 }
@@ -234,6 +351,59 @@ impl InboxService {
         }
 
         Ok(svc)
+    }
+
+    async fn handle_discovered_peer(&self, remote_id: EndpointId, remote_sa: SocketAddr, via: &str) {
+        let pid = remote_id.to_string();
+        let Ok(Some(peer)) = self.inner.db.get_peer(&pid).await else {
+            return;
+        };
+        if !peer.trusted {
+            return;
+        }
+        let changed = peer.last_addrs.first().copied() != Some(remote_sa);
+        if via == "beacon" {
+            self.inner
+                .last_beacon_addrs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pid.clone(), (remote_sa, Instant::now()));
+        }
+        self.inner.memory_lookup.add_endpoint_info(EndpointAddr::from_parts(
+            remote_id,
+            [TransportAddr::Ip(remote_sa)],
+        ));
+        if changed {
+            let mut merged = vec![remote_sa];
+            for existing in &peer.last_addrs {
+                if *existing != remote_sa && merged.len() < 4 {
+                    merged.push(*existing);
+                }
+            }
+            let _ = self.inner.db.update_peer_seen(&pid, &merged).await;
+            tracing::info!(peer = %pid, addr = %remote_sa, via, "auto-refreshed paired peer address");
+            let _ = self.inner.events.send(InboxEvent::PeerOnline {
+                node_id: pid.clone(),
+                display_name: peer.display_name.clone(),
+            });
+        }
+        let svc_follow = self.clone();
+        let pid_follow = pid.clone();
+        tokio::spawn(async move {
+            if changed {
+                let _ = svc_follow.sync_with_peer(&pid_follow).await;
+            }
+            if let Ok(queued) = svc_follow.inner.db.list_queued_messages(&pid_follow, 20).await {
+                if !queued.is_empty() {
+                    let _ = svc_follow.flush_queued_messages(&pid_follow).await;
+                }
+            }
+        });
+    }
+
+    /// Triggers an immediate signed LAN beacon burst (e.g. on app resume or Wi-Fi switch).
+    pub fn poke_discovery(&self) {
+        self.inner.beacon_poke.notify_one();
     }
 
     pub fn node_id(&self) -> EndpointId {
@@ -280,17 +450,104 @@ impl InboxService {
     }
 
     /// Lightweight reachability check: succeeds when peer answers a quick sync handshake.
+    /// Budget leaves room for sequential fallback across stale beacon/cached/hotspot candidates.
     pub async fn is_peer_online(&self, peer_id: &str) -> bool {
         if peer_id == "self" {
             return true;
         }
         tokio::time::timeout(
-            std::time::Duration::from_millis(1600),
+            Duration::from_millis(5500),
             self.sync_with_peer(peer_id),
         )
         .await
         .map(|r| r.is_ok())
         .unwrap_or(false)
+    }
+
+    /// Runs a live connection diagnostic trying cached IP, signed beacon IP, and hotspot gateway.
+    pub async fn diagnose_peer(&self, peer_id: &str) -> Result<PeerDiagnostics> {
+        self.poke_discovery();
+        let peer = self
+            .inner
+            .db
+            .get_peer(peer_id)
+            .await?
+            .ok_or_else(|| InboxError::NotFound(format!("peer {peer_id}")))?;
+        let local_addrs: Vec<String> = self.local_addrs().into_iter().map(|s| s.to_string()).collect();
+        let gateways_raw = tokio::task::spawn_blocking(detect_default_gateways)
+            .await
+            .unwrap_or_default();
+        let gateways: Vec<String> = gateways_raw.iter().map(|ip| ip.to_string()).collect();
+        let cached_addrs: Vec<String> = peer.last_addrs.iter().map(|s| s.to_string()).collect();
+        let last_beacon_addr = self
+            .inner
+            .last_beacon_addrs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer_id)
+            .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(45))
+            .map(|(s, _)| s.to_string());
+        let queued_count = self
+            .inner
+            .db
+            .list_queued_messages(peer_id, 200)
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0);
+
+        let (direct_connect_ok, connected_addr, summary) = match tokio::time::timeout(
+            Duration::from_millis(7000),
+            self.connect_peer_multi(&peer),
+        )
+        .await
+        {
+            Ok(Ok(conn)) => {
+                let addr = conn
+                    .paths()
+                    .iter()
+                    .find_map(|p| match p.remote_addr() {
+                        TransportAddr::Ip(sa) => Some(*sa),
+                        _ => None,
+                    });
+                let _ = self.flush_queued_messages(peer_id).await;
+                let addr_str = addr.map(|s| s.to_string());
+                let msg = match &addr_str {
+                    Some(a) => format!("Connected directly at {a}."),
+                    None => "Connected directly.".to_string(),
+                };
+                (true, addr_str, msg)
+            }
+            Ok(Err(e)) => (
+                false,
+                None,
+                format!(
+                    "No reply from {}. Make sure Super Send is open on both devices and the Wi-Fi router does not have AP/Client Isolation turned on. ({e})",
+                    peer.display_name
+                ),
+            ),
+            Err(_) => (
+                false,
+                None,
+                format!(
+                    "Timed out reaching {}. Check both devices are on the same Wi-Fi/hotspot and AP Isolation is off (or update IP:port manually).",
+                    peer.display_name
+                ),
+            ),
+        };
+
+        Ok(PeerDiagnostics {
+            peer_id: peer_id.to_string(),
+            local_addrs,
+            gateways,
+            cached_addrs,
+            last_beacon_addr,
+            beacon_listening: self.inner.beacon_listening.load(Ordering::SeqCst),
+            mdns_active: self.inner.mdns_active,
+            direct_connect_ok,
+            connected_addr,
+            queued_count,
+            summary,
+        })
     }
 
     /// Returns current direct local/hotspot socket addresses for QR pairing.
@@ -456,6 +713,7 @@ impl InboxService {
         self.inner.db.insert_outgoing_message(&mut msg).await?;
 
         if peer_id != "self" {
+            self.poke_discovery();
             let svc = self.clone();
             let msg_clone = msg.clone();
             tokio::spawn(async move {
@@ -621,12 +879,12 @@ impl InboxService {
             .get_peer(peer_id)
             .await?
             .ok_or_else(|| InboxError::NotFound(format!("peer {peer_id}")))?;
-        let addr = self.build_endpoint_addr(&peer)?;
+        if !peer.trusted {
+            return Err(InboxError::UntrustedPeer(peer_id.to_string()));
+        }
 
         let conn = self
-            .inner
-            .endpoint
-            .connect(addr, SYNC_ALPN)
+            .connect_peer_multi(&peer)
             .await
             .map_err(|e| InboxError::Network(format!("sync connect failed: {e}")))?;
 
@@ -662,12 +920,8 @@ impl InboxService {
         if !peer.trusted {
             return Err(InboxError::UntrustedPeer(msg.peer_id.clone()));
         }
-        let addr = self.build_endpoint_addr(&peer)?;
-
         let conn = self
-            .inner
-            .endpoint
-            .connect(addr, SYNC_ALPN)
+            .connect_peer_multi(&peer)
             .await
             .map_err(|e| InboxError::Network(format!("message connect failed: {e}")))?;
 
@@ -709,6 +963,10 @@ impl InboxService {
                 .db
                 .update_delivery_state(&message_id, "delivered")
                 .await?;
+            let _ = self.inner.events.send(InboxEvent::MessageDelivered {
+                message_id,
+                peer_id: msg.peer_id.clone(),
+            });
         }
         Ok(())
     }
@@ -1053,6 +1311,104 @@ impl InboxService {
         Ok(abs_dest)
     }
 
+    async fn connect_peer_multi(&self, peer: &PeerRecord) -> Result<Connection> {
+        let id = EndpointId::from_str(&peer.node_id)
+            .map_err(|e| InboxError::Network(e.to_string()))?;
+        let mut candidates: Vec<SocketAddr> = Vec::new();
+        let mut push_unique = |sa: SocketAddr| {
+            if is_local_ip(&sa.ip()) && !candidates.contains(&sa) {
+                candidates.push(sa);
+            }
+        };
+
+        // 1. Freshly heard signed LAN beacon address (expires after 45 s so stale Wi-Fi IPs never stick).
+        if let Some((bsa, ts)) = self
+            .inner
+            .last_beacon_addrs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer.node_id)
+            .copied()
+        {
+            if ts.elapsed() < Duration::from_secs(45) {
+                push_unique(bsa);
+            }
+        }
+
+        // 2. Cached DB addresses (+ fixed listen port variant on same non-loopback IP).
+        for sa in &peer.last_addrs {
+            push_unique(*sa);
+            if sa.port() != DEFAULT_LISTEN_PORT && !sa.ip().is_loopback() {
+                push_unique(SocketAddr::new(sa.ip(), DEFAULT_LISTEN_PORT));
+            }
+        }
+
+        // 3. Phone hotspot default gateway fallback (desktop connected to phone's SoftAP).
+        if let Ok(gateways) = tokio::task::spawn_blocking(detect_default_gateways).await {
+            for gw in gateways {
+                push_unique(SocketAddr::new(gw, DEFAULT_LISTEN_PORT));
+            }
+        }
+
+        candidates.truncate(5);
+
+        if candidates.is_empty() {
+            return Err(InboxError::Network(
+                "no local/hotspot address known yet for this device".into(),
+            ));
+        }
+
+        // Try each candidate sequentially so a wrong cert (e.g. another node on :42424)
+        // never aborts a valid fallback address. Per-candidate 1000 ms keeps all 5 under
+        // is_peer_online's 5500 ms and diagnose_peer's 7000 ms outer timeouts.
+        let mut last_err: Option<String> = None;
+        let mut connected: Option<Connection> = None;
+        for candidate in candidates {
+            let endpoint_addr = EndpointAddr::from_parts(id, [TransportAddr::Ip(candidate)]);
+            match tokio::time::timeout(
+                Duration::from_millis(1000),
+                self.inner.endpoint.connect(endpoint_addr, SYNC_ALPN),
+            )
+            .await
+            {
+                Ok(Ok(conn)) => {
+                    connected = Some(conn);
+                    break;
+                }
+                Ok(Err(e)) => {
+                    last_err = Some(e.to_string());
+                }
+                Err(_) => {
+                    last_err = Some(format!("timed out connecting to {candidate}"));
+                }
+            }
+        }
+
+        let conn = connected.ok_or_else(|| {
+            InboxError::Network(last_err.unwrap_or_else(|| "all local candidates failed".into()))
+        })?;
+
+        if let Some(sa) = conn.paths().iter().find_map(|p| match p.remote_addr() {
+            TransportAddr::Ip(sa) => Some(*sa),
+            _ => None,
+        }) {
+            // Only persist the actually verified remote SocketAddr so a speculative :42424
+            // can never poison MemoryLookup and cause UnknownIssuer against another node.
+            let merged = vec![sa];
+            self.inner.memory_lookup.add_endpoint_info(EndpointAddr::from_parts(
+                id,
+                [TransportAddr::Ip(sa)],
+            ));
+            let _ = self.inner.db.update_peer_seen(&peer.node_id, &merged).await;
+            let _ = self.inner.events.send(InboxEvent::PeerOnline {
+                node_id: peer.node_id.clone(),
+                display_name: peer.display_name.clone(),
+            });
+        }
+        Ok(conn)
+    }
+
+    #[allow(dead_code)]
     fn build_endpoint_addr(&self, peer: &PeerRecord) -> Result<EndpointAddr> {
         let id = EndpointId::from_str(&peer.node_id)
             .map_err(|e| InboxError::Network(e.to_string()))?;
@@ -1251,13 +1607,22 @@ impl ProtocolHandler for SyncProtocolHandler {
                     .await
                     .map_err(AcceptError::from_err)?;
                 if let Some(sa) = remote_ip {
+                    // Persist only the observed remote address; connect_peer_multi probes :42424
+                    // explicitly without poisoning MemoryLookup with an unverified port.
+                    let merged = vec![sa];
                     self.memory_lookup.add_endpoint_info(EndpointAddr::from_parts(
                         remote_id,
                         [TransportAddr::Ip(sa)],
                     ));
-                    let _ = self.db.update_peer_seen(&peer_str, &[sa]).await;
+                    let _ = self.db.update_peer_seen(&peer_str, &merged).await;
                 } else {
                     let _ = self.db.update_peer_seen(&peer_str, &[]).await;
+                }
+                if let Ok(Some(p)) = self.db.get_peer(&peer_str).await {
+                    let _ = self.events.send(InboxEvent::PeerOnline {
+                        node_id: peer_str.clone(),
+                        display_name: p.display_name,
+                    });
                 }
                 self.db
                     .advance_peer_sync_seq(&peer_str, seq)
@@ -1326,6 +1691,22 @@ impl ProtocolHandler for SyncProtocolHandler {
                 {
                     let _ = send.finish();
                     return Ok(());
+                }
+                if let Some(sa) = remote_ip {
+                    let merged = vec![sa];
+                    self.memory_lookup.add_endpoint_info(EndpointAddr::from_parts(
+                        remote_id,
+                        [TransportAddr::Ip(sa)],
+                    ));
+                    let _ = self.db.update_peer_seen(&peer_str, &merged).await;
+                } else {
+                    let _ = self.db.update_peer_seen(&peer_str, &[]).await;
+                }
+                if let Ok(Some(p)) = self.db.get_peer(&peer_str).await {
+                    let _ = self.events.send(InboxEvent::PeerOnline {
+                        node_id: peer_str.clone(),
+                        display_name: p.display_name,
+                    });
                 }
                 let local_id = self.endpoint.id().to_string();
                 let missed = self
@@ -1967,5 +2348,92 @@ mod tests {
 
         sender.shutdown().await.unwrap();
         receiver.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_events_fallback_and_untrusted_sync_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "disc-a", true),
+            &tmp.path().join("disc-a.key"),
+        )
+        .await
+        .unwrap();
+        let b = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "disc-b", true),
+            &tmp.path().join("disc-b.key"),
+        )
+        .await
+        .unwrap();
+
+        // Untrusted peer present in DB MUST be rejected with UntrustedPeer by sync_with_peer.
+        let b_id = b.node_id().to_string();
+        sqlx::query(
+            "INSERT INTO peers (node_id, display_name, device_kind, trusted, last_addrs_json, last_sync_seq, last_seen_at)
+             VALUES (?, 'Untrusted', 'android', 0, '[]', 0, 0)",
+        )
+        .bind(&b_id)
+        .execute(a.db().pool())
+        .await
+        .unwrap();
+        assert!(matches!(
+            a.sync_with_peer(&b_id).await,
+            Err(InboxError::UntrustedPeer(_))
+        ));
+
+        // Pair A <-> B legitimately.
+        let (_, ticket) = b.create_pairing_ticket().unwrap();
+        let (peer_b, _) = a.pair_with_ticket(&ticket).await.unwrap();
+        let live_addrs = b.local_addrs();
+        assert!(!live_addrs.is_empty());
+
+        // Prepend a guaranteed-dead loopback port ahead of the real address; fallback must succeed.
+        let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mut stale_list = vec![dead];
+        stale_list.extend(live_addrs.iter().copied());
+        a.db().update_peer_seen(&peer_b.node_id, &stale_list).await.unwrap();
+
+        let diag = a.diagnose_peer(&peer_b.node_id).await.unwrap();
+        assert!(diag.direct_connect_ok, "expected fallback connect to succeed: {}", diag.summary);
+
+        // Sending text must emit MessageDelivered on A and PeerOnline on B.
+        let mut rx_a = a.subscribe();
+        let mut rx_b = b.subscribe();
+        let msg = a.send_text_message(&peer_b.node_id, "hi", None).await.unwrap();
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match rx_a.recv().await.unwrap() {
+                    InboxEvent::MessageDelivered { message_id, peer_id }
+                        if message_id == msg.id && peer_id == peer_b.node_id =>
+                    {
+                        return true;
+                    }
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("sender did not emit MessageDelivered");
+        assert!(delivered);
+
+        let peer_online = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match rx_b.recv().await.unwrap() {
+                    InboxEvent::PeerOnline { node_id, .. }
+                        if node_id == a.node_id().to_string() =>
+                    {
+                        return true;
+                    }
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("receiver did not emit PeerOnline on incoming message");
+        assert!(peer_online);
+
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
     }
 }

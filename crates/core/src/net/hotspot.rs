@@ -48,9 +48,15 @@ fn linux_default_gateways() -> Vec<IpAddr> {
 #[cfg(target_os = "windows")]
 fn windows_default_gateways() -> Vec<IpAddr> {
     use std::net::Ipv4Addr;
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
-    // Lightweight call on a background task only (never on UI thread).
-    let Ok(output) = Command::new("route").args(["print", "-4", "0.0.0.0"]).output() else {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // Lightweight call on a background task only (never on UI thread, never flash a console).
+    let Ok(output) = Command::new("route")
+        .args(["print", "-4", "0.0.0.0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&output.stdout);

@@ -83,10 +83,25 @@ export interface TransferProgressState {
   speed_bps: number;
 }
 
+export interface PeerDiagnostics {
+  peer_id: string;
+  local_addrs: string[];
+  gateways: string[];
+  cached_addrs: string[];
+  last_beacon_addr: string | null;
+  beacon_listening: boolean;
+  mdns_active: boolean;
+  direct_connect_ok: boolean;
+  connected_addr: string | null;
+  queued_count: number;
+  summary: string;
+}
+
 export type InboxEvent =
   | { event: "peer_paired"; node_id: string; display_name: string }
   | { event: "peer_online"; node_id: string; display_name: string }
   | { event: "message_received"; message_id: string; peer_id: string; kind: string }
+  | { event: "message_delivered"; message_id: string; peer_id: string }
   | ({ event: "transfer_progress" } & TransferProgressState)
   | {
       event: "transfer_completed";

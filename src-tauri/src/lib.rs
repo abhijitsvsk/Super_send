@@ -155,6 +155,22 @@ async fn is_peer_online(state: State<'_, AppState>, peer_id: String) -> Result<b
 }
 
 #[tauri::command]
+async fn poke_discovery(state: State<'_, AppState>) -> Result<(), String> {
+    let svc = require_service(&state).await?;
+    svc.poke_discovery();
+    Ok(())
+}
+
+#[tauri::command]
+async fn diagnose_peer(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<local_inbox_core::transfer::service::PeerDiagnostics, String> {
+    let svc = require_service(&state).await?;
+    svc.diagnose_peer(&peer_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn get_pairing_ticket(state: State<'_, AppState>) -> Result<String, String> {
     let svc = require_service(&state).await?;
     let (_, encoded) = svc.create_pairing_ticket().map_err(|e| e.to_string())?;
@@ -658,6 +674,8 @@ pub fn run() {
             rename_peer,
             unpair_peer,
             is_peer_online,
+            poke_discovery,
+            diagnose_peer,
             get_pairing_ticket,
             pair_with_ticket,
             list_peers,
