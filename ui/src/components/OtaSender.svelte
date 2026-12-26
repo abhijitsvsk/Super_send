@@ -14,7 +14,7 @@
   let selectedPeerId = $state("");
   let apkPath = $state("");
   let verName = $state("1.0.0");
-  let verCode = $state("1010");
+  let verCode = $state("1011");
   let abi = $state("arm64-v8a");
   let sending = $state(false);
   let loadedMeta = $state(false);
@@ -99,7 +99,7 @@
 
   <div class="grid-3">
     <input type="text" bind:value={verName} placeholder="1.0.0" aria-label="Version name" />
-    <input type="text" class="tabular" bind:value={verCode} placeholder="1010" aria-label="Version code" />
+    <input type="text" class="tabular" bind:value={verCode} placeholder="1011" aria-label="Version code" />
     <select bind:value={abi} aria-label="ABI">
       <option value="arm64-v8a">arm64-v8a</option>
       <option value="universal">universal</option>

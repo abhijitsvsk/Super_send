@@ -36,7 +36,7 @@
                    "shortDescription":  "Fast local-only phone-to-laptop chat & file transfer",
                    "targets":  "all",
                    "android":  {
-                                   "versionCode":  1010
+                                   "versionCode":  1011
                                },
                    "icon":  [
                                 "icons/icon.png",
