@@ -16,15 +16,75 @@
 
   let scroller = $state<HTMLDivElement | null>(null);
   let brokenImages = $state<Record<string, boolean>>({});
+  let openMenuMsgId = $state<string | null>(null);
+  let lightbox = $state<{ msg: MessageRecord; att: AttachmentRecord; url: string | null; loading: boolean } | null>(null);
   let lastCount = 0;
+  let lastTailId: string | null = null;
+  let lastPeerId: string | null = null;
+  let prevScrollHeight = 0;
+  let prevScrollTop = 0;
 
   $effect(() => {
     const count = store.messages.length;
-    if (scroller && count !== lastCount) {
+    const tailId = count > 0 ? store.messages[count - 1].id : null;
+    const peerId = store.activePeerId;
+    const op = store.lastListOp;
+    const el = scroller;
+    if (!el) return;
+
+    const peerChanged = peerId !== lastPeerId;
+    lastPeerId = peerId;
+
+    if (peerChanged || op === "replace") {
       lastCount = count;
+      lastTailId = tailId;
       requestAnimationFrame(() => {
         if (scroller) scroller.scrollTop = scroller.scrollHeight;
       });
+      return;
+    }
+
+    if (op === "prepend") {
+      lastCount = count;
+      lastTailId = tailId;
+      const oldH = prevScrollHeight;
+      const oldT = prevScrollTop;
+      requestAnimationFrame(() => {
+        if (scroller) {
+          scroller.scrollTop = oldT + (scroller.scrollHeight - oldH);
+        }
+      });
+      return;
+    }
+
+    if (op === "delete") {
+      lastCount = count;
+      lastTailId = tailId;
+      return;
+    }
+
+    if (count > lastCount || (op === "append" && tailId !== lastTailId)) {
+      const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const lastMsg = count > 0 ? store.messages[count - 1] : null;
+      const mine = Boolean(lastMsg && store.device && lastMsg.sender_id === store.device.node_id);
+      lastCount = count;
+      lastTailId = tailId;
+      if (mine || distFromBottom < 180) {
+        requestAnimationFrame(() => {
+          if (scroller) scroller.scrollTop = scroller.scrollHeight;
+        });
+      }
+    } else {
+      lastCount = count;
+      lastTailId = tailId;
+    }
+  });
+
+  $effect(() => {
+    for (const m of store.messages) {
+      if (m.reply_to_id && !store.messages.some((x) => x.id === m.reply_to_id) && !store.replySnippets[m.reply_to_id]) {
+        void store.ensureReplySnippet(m.reply_to_id);
+      }
     }
   });
 
@@ -32,9 +92,63 @@
     return Boolean(store.device && msg.sender_id === store.device.node_id);
   }
 
-  function findReply(replyId: string | null): MessageRecord | null {
+  function findReplySnippet(replyId: string | null): string | null {
     if (!replyId) return null;
-    return store.messages.find((m) => m.id === replyId) ?? null;
+    const local = store.messages.find((m) => m.id === replyId);
+    if (local) return local.body || local.attachments[0]?.file_name || "Attachment";
+    const remote = store.replySnippets[replyId];
+    if (remote) return remote.body || remote.file_name || "Attachment";
+    return "Earlier message";
+  }
+
+  async function handleLoadOlder() {
+    if (scroller) {
+      prevScrollHeight = scroller.scrollHeight;
+      prevScrollTop = scroller.scrollTop;
+    }
+    await store.loadOlderMessages();
+  }
+
+  async function openLightbox(msg: MessageRecord, att: AttachmentRecord) {
+    const thumb = api.thumbDataUrl(att.thumb_bytes);
+    lightbox = { msg, att, url: thumb, loading: true };
+    const missing = !store.isAndroid && Boolean(store.missingAttachments[att.id]);
+    if (att.local_path && !att.local_path.startsWith("content://")) {
+      if (missing) {
+        lightbox = { msg, att, url: thumb, loading: false };
+        return;
+      }
+      const fullUrl = api.filePreviewUrl(att.local_path);
+      if (fullUrl) {
+        lightbox = { msg, att, url: fullUrl, loading: false };
+        return;
+      }
+    }
+    if (att.local_path && att.local_path.startsWith("content://")) {
+      lightbox = { msg, att, url: thumb, loading: false };
+      return;
+    }
+    const previewPath = await store.previewAttachment(msg.peer_id, att);
+    if (!lightbox || lightbox.att.id !== att.id) return;
+    if (previewPath) {
+      const fullUrl = api.filePreviewUrl(previewPath);
+      lightbox = { msg, att, url: fullUrl ?? thumb, loading: false };
+    } else {
+      lightbox = { msg, att, url: thumb, loading: false };
+    }
+  }
+
+  function closeLightbox() {
+    lightbox = null;
+  }
+
+  async function shareAtt(att: AttachmentRecord) {
+    if (!att.local_path) return;
+    try {
+      await api.shareLocalFile(att.local_path, att.mime_type);
+    } catch (e) {
+      store.toast(`Could not share file: ${String(e)}`, "error", 3500);
+    }
   }
 
   async function openAtt(msg: MessageRecord, att: AttachmentRecord) {
@@ -102,6 +216,18 @@
   }
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === "Escape") {
+      if (lightbox) closeLightbox();
+      if (openMenuMsgId) openMenuMsgId = null;
+    }
+  }}
+  onclick={() => {
+    if (openMenuMsgId) openMenuMsgId = null;
+  }}
+/>
+
 <div class="timeline" bind:this={scroller}>
   {#if store.messages.length === 0 && !store.loadingMessages}
     {@const empty = emptyStateCopy()}
@@ -123,11 +249,24 @@
     </div>
   {:else}
     <div class="messages-inner">
+      {#if store.hasMoreMessages}
+        <div class="load-older-wrap">
+          <button
+            type="button"
+            class="load-older-btn"
+            disabled={store.loadingOlder}
+            onclick={() => void handleLoadOlder()}
+          >
+            {store.loadingOlder ? "Loading older messages…" : "Load older messages"}
+          </button>
+        </div>
+      {/if}
+
       {#each store.messages as msg, idx (msg.id)}
         {@const prev = idx > 0 ? store.messages[idx - 1] : null}
         {@const showDate = !prev || dateKey(prev.created_at) !== dateKey(msg.created_at)}
         {@const mine = isMine(msg)}
-        {@const replyMsg = findReply(msg.reply_to_id)}
+        {@const replyText = findReplySnippet(msg.reply_to_id)}
 
         {#if showDate}
           <div class="date-sep">
@@ -136,13 +275,11 @@
         {/if}
 
         <div class="msg-row" class:mine>
-          <article class="bubble anim-bubble" class:mine>
-            {#if replyMsg}
+          <article class="bubble anim-bubble" class:mine class:menu-open={openMenuMsgId === msg.id}>
+            {#if replyText}
               <div class="reply-ref">
                 <span class="reply-label">Replying to</span>
-                <span class="reply-text">
-                  {replyMsg.body || replyMsg.attachments[0]?.file_name || "Attachment"}
-                </span>
+                <span class="reply-text">{replyText}</span>
               </div>
             {/if}
 
@@ -151,16 +288,17 @@
                 {#each msg.attachments as att (att.id)}
                   {@const prog = store.transfers[att.id]}
                   {@const failedErr = store.failedTransfers[att.id]}
+                  {@const savedOnPeer = Boolean(store.savedAttachments[att.id])}
+                  {@const sourceMissing = !store.isAndroid && Boolean(store.missingAttachments[att.id])}
                   {@const isImg = isImageMime(att.mime_type, att.file_name)}
-                  {@const localPreview = isImg && !brokenImages[att.id] ? api.filePreviewUrl(att.local_path) : null}
-                  {@const preview = localPreview ?? (isImg ? api.thumbDataUrl(att.thumb_bytes) : null)}
+                  {@const preview = isImg && !brokenImages[att.id] ? api.thumbDataUrl(att.thumb_bytes) : null}
 
                   {#if preview}
                     <button
                       type="button"
                       class="img-preview-btn"
-                      onclick={() => openAtt(msg, att)}
-                      title={`Open ${att.file_name}`}
+                      onclick={() => void openLightbox(msg, att)}
+                      title={`View ${att.file_name}`}
                     >
                       <img
                         src={preview}
@@ -180,21 +318,26 @@
                       <span class="file-sub tabular">
                         {formatBytes(att.size_bytes)}
                         {#if prog}
+                          · {prog.direction === "send" ? "Sending" : "Downloading"}
                           · {formatMbps(prog.speed_bps)}
                           · {prog.total_bytes > 0
                             ? `${Math.min(100, Math.round((prog.bytes_done / prog.total_bytes) * 100))}%`
                             : "…"}
                         {:else if failedErr}
                           · Failed
+                        {:else if mine && savedOnPeer}
+                          · <span class="saved-peer">Saved on {store.activePeer?.device_kind.toLowerCase() === "android" ? "Phone" : store.activeTitle}</span>{#if sourceMissing} · <span class="missing-badge">Source missing</span>{/if}
+                        {:else if sourceMissing}
+                          · <span class="missing-badge">Source missing</span>
                         {:else if att.local_path}
                           · Saved
-                        {:else}
+                        {:else if !mine}
                           · Not downloaded
                         {/if}
                       </span>
                     </div>
                     <div class="file-actions">
-                      {#if prog}
+                      {#if prog && prog.direction !== "send"}
                         <button
                           type="button"
                           class="chip-btn"
@@ -204,16 +347,26 @@
                           <Icon name="close" size={13} />
                           Cancel
                         </button>
-                      {:else if att.local_path}
+                      {:else if att.local_path && !sourceMissing}
                         <button
                           type="button"
                           class="chip-btn"
-                          onclick={() => openAtt(msg, att)}
+                          onclick={() => (isImg ? void openLightbox(msg, att) : void openAtt(msg, att))}
                         >
                           <Icon name="external" size={13} />
                           Open
                         </button>
-                        {#if !store.isAndroid}
+                        {#if store.isAndroid}
+                          <button
+                            type="button"
+                            class="chip-icon"
+                            onclick={() => void shareAtt(att)}
+                            title="Share"
+                            aria-label="Share file"
+                          >
+                            <Icon name="share" size={14} />
+                          </button>
+                        {:else}
                           <button
                             type="button"
                             class="chip-icon"
@@ -224,11 +377,11 @@
                             <Icon name="folder" size={14} />
                           </button>
                         {/if}
-                      {:else}
+                      {:else if !mine}
                         <button
                           type="button"
                           class="chip-btn"
-                          onclick={() => openAtt(msg, att)}
+                          onclick={() => (isImg ? void openLightbox(msg, att) : void openAtt(msg, att))}
                           title="Open using temporary preview (auto-clears in 24h)"
                         >
                           <Icon name="external" size={13} />
@@ -320,13 +473,30 @@
               <span class="meta-label">
                 {mine ? "You" : store.activeTitle} · {msg.kind} · {msg.delivery_state}
               </span>
+              <button
+                type="button"
+                class="meta-more-btn"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  openMenuMsgId = openMenuMsgId === msg.id ? null : msg.id;
+                }}
+                aria-label="Message actions"
+                title="Actions"
+              >
+                <Icon name="more" size={13} />
+              </button>
             </footer>
 
-            <div class="quick-actions" aria-label="Message actions">
+            <!-- svelte-ignore a11y_click_events_have_key_events -->
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div class="quick-actions" aria-label="Message actions" onclick={(e) => e.stopPropagation()}>
               <button
                 type="button"
                 class="qa-btn"
-                onclick={() => copyMsg(msg)}
+                onclick={() => {
+                  openMenuMsgId = null;
+                  void copyMsg(msg);
+                }}
                 title="Copy"
                 aria-label="Copy message"
               >
@@ -335,7 +505,10 @@
               <button
                 type="button"
                 class="qa-btn"
-                onclick={() => (store.replyTo = msg)}
+                onclick={() => {
+                  openMenuMsgId = null;
+                  store.replyTo = msg;
+                }}
                 title="Reply"
                 aria-label="Reply to message"
               >
@@ -344,7 +517,10 @@
               <button
                 type="button"
                 class="qa-btn danger"
-                onclick={() => store.deleteMessage(msg.id)}
+                onclick={() => {
+                  openMenuMsgId = null;
+                  void store.deleteMessage(msg.id);
+                }}
                 title="Delete"
                 aria-label="Delete message"
               >
@@ -357,6 +533,75 @@
     </div>
   {/if}
 </div>
+
+{#if lightbox}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="lightbox-backdrop anim-modal-backdrop" onclick={closeLightbox}>
+    <div class="lightbox-bar" onclick={(e) => e.stopPropagation()}>
+      <div class="lightbox-meta">
+        <strong title={lightbox.att.file_name}>{lightbox.att.file_name}</strong>
+        <span class="tabular">{formatBytes(lightbox.att.size_bytes)}</span>
+      </div>
+      <div class="lightbox-actions">
+        {#if !lightbox.att.local_path}
+          <button
+            type="button"
+            class="chip-btn"
+            onclick={() => lightbox && void downloadAtt(lightbox.msg, lightbox.att)}
+          >
+            <Icon name="download" size={14} />
+            Save
+          </button>
+        {:else}
+          {#if store.isAndroid}
+            <button
+              type="button"
+              class="chip-btn"
+              onclick={() => lightbox && void shareAtt(lightbox.att)}
+            >
+              <Icon name="share" size={14} />
+              Share
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="chip-btn"
+            onclick={() => lightbox && void openAtt(lightbox.msg, lightbox.att)}
+          >
+            <Icon name="external" size={14} />
+            Open
+          </button>
+        {/if}
+        <button type="button" class="lb-close" onclick={closeLightbox} aria-label="Close viewer">
+          <Icon name="close" size={18} />
+        </button>
+      </div>
+    </div>
+    <div class="lightbox-stage" onclick={(e) => e.stopPropagation()}>
+      {#if lightbox.url}
+        <img
+          src={lightbox.url}
+          alt={lightbox.att.file_name}
+          onerror={() => {
+            if (!lightbox) return;
+            const thumb = api.thumbDataUrl(lightbox.att.thumb_bytes);
+            if (thumb && lightbox.url !== thumb) {
+              lightbox = { ...lightbox, url: thumb, loading: false };
+            } else {
+              lightbox = { ...lightbox, url: null, loading: false };
+            }
+          }}
+        />
+      {:else}
+        <p class="lb-empty">Preview unavailable</p>
+      {/if}
+      {#if lightbox.loading}
+        <span class="lb-loading">Loading full resolution…</span>
+      {/if}
+    </div>
+  </div>
+{/if}
 
 <style>
   .timeline {
@@ -699,10 +944,142 @@
     transition: opacity var(--t-fast) ease, transform var(--t-fast) ease;
   }
   .bubble:hover .quick-actions,
-  .bubble:focus-within .quick-actions {
+  .bubble:focus-within .quick-actions,
+  .bubble.menu-open .quick-actions {
     opacity: 1;
     transform: translateY(0);
     pointer-events: auto;
+  }
+
+  .meta-more-btn {
+    border: none;
+    background: transparent;
+    color: var(--ink-muted);
+    padding: 0 2px;
+    display: none;
+    place-items: center;
+    border-radius: 4px;
+  }
+  @media (hover: none), (pointer: coarse), (max-width: 759px) {
+    .meta-more-btn {
+      display: inline-grid;
+      min-width: 30px;
+      min-height: 28px;
+      padding: 4px 6px;
+    }
+    .quick-actions {
+      gap: 4px;
+      padding: 4px;
+      top: -18px;
+    }
+    .qa-btn {
+      width: 34px;
+      height: 34px;
+    }
+  }
+
+  .load-older-wrap {
+    display: flex;
+    justify-content: center;
+    margin-bottom: 6px;
+  }
+  .load-older-btn {
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface);
+    color: var(--ink-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 14px;
+    border-radius: var(--radius-pill);
+  }
+  .load-older-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .saved-peer {
+    color: var(--status-online);
+    font-weight: 600;
+  }
+  .missing-badge {
+    color: var(--status-error);
+    font-weight: 600;
+  }
+
+  .lightbox-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(8, 10, 14, 0.92);
+    z-index: 85;
+    display: flex;
+    flex-direction: column;
+    backdrop-filter: blur(6px);
+  }
+  .lightbox-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: max(12px, env(safe-area-inset-top)) 16px 12px;
+    color: #fff;
+  }
+  .lightbox-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .lightbox-meta strong {
+    font-size: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .lightbox-meta span {
+    font-size: 12px;
+    opacity: 0.72;
+  }
+  .lightbox-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .lb-close {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(255, 255, 255, 0.1);
+    color: #fff;
+    display: grid;
+    place-items: center;
+  }
+  .lightbox-stage {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    place-items: center;
+    padding: 12px 16px max(18px, env(safe-area-inset-bottom));
+    position: relative;
+  }
+  .lightbox-stage img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    border-radius: 8px;
+  }
+  .lb-empty {
+    color: rgba(255, 255, 255, 0.75);
+    font-size: 14px;
+  }
+  .lb-loading {
+    position: absolute;
+    bottom: 24px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.65);
+    color: #fff;
+    font-size: 12px;
   }
 
   .qa-btn {

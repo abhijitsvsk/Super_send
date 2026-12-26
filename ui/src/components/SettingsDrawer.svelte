@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
+  import OtaSender from "./OtaSender.svelte";
   import { store } from "../lib/store.svelte";
   import { api } from "../lib/api";
   import { formatBytes, platformLabel, shortNodeId } from "../lib/format";
@@ -16,12 +17,7 @@
   let autostartEnabled = $state(false);
   let togglingAutostart = $state(false);
   let exportingChats = $state(false);
-  let otaPeerId = $state("");
-  let otaApkPath = $state("");
-  let otaVerName = $state("1.0.0");
-  let otaVerCode = $state("1010");
-  let otaAbi = $state("arm64-v8a");
-  let otaSending = $state(false);
+  let importingChats = $state(false);
 
   $effect(() => {
     if (store.settingsOpen) {
@@ -36,10 +32,6 @@
           .then((m) => m.isEnabled())
           .then((on) => (autostartEnabled = on))
           .catch(() => {});
-      }
-      if (!otaPeerId) {
-        const android = store.peers.find((p) => p.device_kind.toLowerCase() === "android");
-        otaPeerId = android?.node_id ?? store.peers[0]?.node_id ?? "";
       }
     }
   });
@@ -127,11 +119,15 @@
     }
   }
 
-  async function toggleDesktopPref(key: "minimize_to_tray" | "desktop_notifications", value: boolean) {
+  async function toggleDesktopPref(
+    key: "minimize_to_tray" | "desktop_notifications" | "hide_notification_text",
+    value: boolean,
+  ) {
     const nextTray = key === "minimize_to_tray" ? value : store.desktopPrefs.minimize_to_tray;
     const nextNotif = key === "desktop_notifications" ? value : store.desktopPrefs.desktop_notifications;
+    const nextHide = key === "hide_notification_text" ? value : store.desktopPrefs.hide_notification_text;
     try {
-      store.desktopPrefs = await api.setDesktopPrefs(nextTray, nextNotif);
+      store.desktopPrefs = await api.setDesktopPrefs(nextTray, nextNotif, nextHide);
     } catch (e) {
       store.toast(`Could not save preference: ${String(e)}`, "error");
     }
@@ -204,6 +200,23 @@
     }
   }
 
+  async function importChats() {
+    importingChats = true;
+    try {
+      const srcPath = await api.pickImportJsonPath();
+      if (!srcPath) return;
+      const res = await api.importChatHistory(srcPath);
+      await store.refreshPeers();
+      await store.loadMessages("replace");
+      void store.refreshSummaries();
+      store.toast(`Imported ${res.imported_count} new messages`, "success", 2800);
+    } catch (e) {
+      store.toast(`Import failed: ${String(e)}`, "error", 4000);
+    } finally {
+      importingChats = false;
+    }
+  }
+
   async function saveDeviceName() {
     const trimmed = nameDraft.trim();
     if (!trimmed) return;
@@ -216,32 +229,6 @@
       store.toast(`Rename failed: ${String(e)}`, "error");
     } finally {
       savingName = false;
-    }
-  }
-
-  async function pickOtaApk() {
-    try {
-      const file = await api.pickApkFile();
-      if (file) otaApkPath = file;
-    } catch (e) {
-      store.toast(`Picker error: ${String(e)}`, "error");
-    }
-  }
-
-  async function sendOtaOffer() {
-    const code = Number.parseInt(otaVerCode, 10);
-    if (!otaPeerId || !otaApkPath || !Number.isFinite(code) || code <= 0) {
-      store.toast("Select a phone, APK file, and valid version code.", "error");
-      return;
-    }
-    otaSending = true;
-    try {
-      await api.offerAndroidUpdate(otaPeerId, otaApkPath, otaVerName.trim(), code, otaAbi);
-      store.toast("Update offer sent to phone", "success", 3200);
-    } catch (e) {
-      store.toast(`OTA offer failed: ${String(e)}`, "error", 4500);
-    } finally {
-      otaSending = false;
     }
   }
 
@@ -381,7 +368,7 @@
               </select>
             </div>
             <p class="muted tabular">
-              App data store: {formatBytes(store.storageStats.blobs_bytes)} · Temp previews: {formatBytes(store.storageStats.preview_cache_bytes)} (auto-cleaned after 24h)
+              App data store: {formatBytes(store.storageStats.blobs_bytes)} · Temp previews: {formatBytes(store.storageStats.preview_cache_bytes)} (auto-cleaned after 24h){#if store.isAndroid} · Staging/updates: {formatBytes(tempCacheBytes)}{/if}
             </p>
             {#if !store.isAndroid}
               <button type="button" class="btn-secondary full-btn" disabled={clearingCache} onclick={clearCache}>
@@ -423,12 +410,22 @@
                   onchange={(e) => void toggleBgListen(e.currentTarget.checked)}
                 />
               </label>
+              <label class="toggle-row">
+                <span>Hide message text in notifications</span>
+                <input
+                  type="checkbox"
+                  checked={store.desktopPrefs.hide_notification_text}
+                  onchange={(e) => void toggleDesktopPref("hide_notification_text", e.currentTarget.checked)}
+                />
+              </label>
               <button type="button" class="btn-secondary full-btn" onclick={openBattery}>
                 <Icon name="shield" size={14} />
                 Allow Unrestricted Battery
               </button>
               <button type="button" class="btn-secondary full-btn" disabled={clearingCache} onclick={clearCache}>
-                {clearingCache ? "Clearing…" : `Clear Temp Cache (${formatBytes(tempCacheBytes)})`}
+                {clearingCache
+                  ? "Clearing…"
+                  : `Clear Temp Cache (${formatBytes(store.storageStats.preview_cache_bytes + tempCacheBytes)})`}
               </button>
             </div>
           {:else}
@@ -450,6 +447,14 @@
                 />
               </label>
               <label class="toggle-row">
+                <span>Hide message text in notifications</span>
+                <input
+                  type="checkbox"
+                  checked={store.desktopPrefs.hide_notification_text}
+                  onchange={(e) => void toggleDesktopPref("hide_notification_text", e.currentTarget.checked)}
+                />
+              </label>
+              <label class="toggle-row">
                 <span>Start with system (minimized)</span>
                 <input
                   type="checkbox"
@@ -465,10 +470,18 @@
         <!-- Backup & Export -->
         <section>
           <h3>Backup</h3>
-          <button type="button" class="btn-secondary full-btn" disabled={exportingChats} onclick={exportChats}>
-            <Icon name="download" size={14} />
-            {exportingChats ? "Exporting…" : "Export Chat History (.json)"}
-          </button>
+          <div class="stack-col">
+            <button type="button" class="btn-secondary full-btn" disabled={exportingChats} onclick={exportChats}>
+              <Icon name="download" size={14} />
+              {exportingChats ? "Exporting…" : "Export Chat History (.json)"}
+            </button>
+            {#if !store.isAndroid}
+              <button type="button" class="btn-secondary full-btn" disabled={importingChats} onclick={importChats}>
+                <Icon name="upload" size={14} />
+                {importingChats ? "Importing…" : "Import Chat History (.json)"}
+              </button>
+            {/if}
+          </div>
         </section>
 
         <!-- Paired Devices -->
@@ -514,37 +527,7 @@
         {#if !store.isAndroid && store.peers.length > 0}
           <section>
             <h3>Send Phone App Update (Local Wi-Fi)</h3>
-            <p class="muted">Push a signed Android APK directly to your phone with zero internet.</p>
-            <div class="ota-form">
-              <select bind:value={otaPeerId} aria-label="Target phone">
-                {#each store.peers as peer (peer.node_id)}
-                  <option value={peer.node_id}>{peer.display_name}</option>
-                {/each}
-              </select>
-              <div class="addr-row">
-                <input
-                  type="text"
-                  placeholder="Select .apk file…"
-                  bind:value={otaApkPath}
-                  readonly
-                />
-                <button type="button" class="btn-secondary" onclick={pickOtaApk}>
-                  Browse
-                </button>
-              </div>
-              <div class="grid-3">
-                <input type="text" bind:value={otaVerName} placeholder="1.0.0" aria-label="Version name" />
-                <input type="text" class="tabular" bind:value={otaVerCode} placeholder="1010" aria-label="Version code" />
-                <select bind:value={otaAbi} aria-label="ABI">
-                  <option value="arm64-v8a">arm64-v8a</option>
-                  <option value="universal">universal</option>
-                </select>
-              </div>
-              <button type="button" class="btn-primary" disabled={otaSending} onclick={sendOtaOffer}>
-                <Icon name="upload" size={15} />
-                {otaSending ? "Sending offer…" : "Send Update to Phone"}
-              </button>
-            </div>
+            <OtaSender />
           </section>
         {/if}
 
@@ -675,8 +658,7 @@
     border: 1px solid var(--accent-border);
   }
 
-  .field-row,
-  .addr-row {
+  .field-row {
     display: flex;
     gap: 6px;
   }
@@ -781,19 +763,6 @@
     border: 1px solid var(--border-strong);
     background: var(--bg-elevated);
     color: var(--ink);
-  }
-
-  .ota-form {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin-top: 8px;
-  }
-
-  .grid-3 {
-    display: grid;
-    grid-template-columns: 1fr 1fr 1.1fr;
-    gap: 6px;
   }
 
   .storage-card {

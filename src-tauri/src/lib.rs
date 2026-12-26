@@ -67,6 +67,7 @@ struct AppState {
     pending_update: Arc<RwLock<Option<PendingUpdateOffer>>>,
     minimize_to_tray: Arc<AtomicBool>,
     desktop_notifications: Arc<AtomicBool>,
+    hide_notification_text: Arc<AtomicBool>,
     is_quitting: Arc<AtomicBool>,
     no_tray: bool,
 }
@@ -85,6 +86,51 @@ struct StorageSettings {
 struct DesktopPrefs {
     minimize_to_tray: bool,
     desktop_notifications: bool,
+    #[serde(default)]
+    hide_notification_text: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MessageSnippet {
+    kind: String,
+    body: String,
+    file_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ImportChatResult {
+    imported_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OtaSidecarMetadata {
+    version_name: String,
+    version_code: i32,
+    abi: String,
+    file_name: Option<String>,
+    size_bytes: Option<u64>,
+}
+
+fn suggest_default_device_name() -> String {
+    if cfg!(target_os = "android") {
+        return "Phone · Android".to_string();
+    }
+    let env_host = std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|s| s.trim().chars().filter(|c| !c.is_control()).take(48).collect::<String>())
+        .filter(|s| !s.is_empty());
+    if let Some(host) = env_host {
+        return host;
+    }
+    if cfg!(target_os = "windows") {
+        "Laptop · Windows".to_string()
+    } else if cfg!(target_os = "macos") {
+        "Mac · macOS".to_string()
+    } else {
+        "Laptop · Linux".to_string()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,12 +398,75 @@ async fn list_messages_tab(
     peer_id: String,
     tab: String,
     limit: Option<i64>,
+    before_created_at: Option<i64>,
+    before_id: Option<String>,
 ) -> Result<Vec<MessageRecord>, String> {
     let svc = require_service(&state).await?;
     svc.db()
-        .list_messages_tab(&peer_id, &tab, limit.unwrap_or(150))
+        .list_messages_tab_before(
+            &peer_id,
+            &tab,
+            limit.unwrap_or(150),
+            before_created_at,
+            before_id.as_deref(),
+        )
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_message_snippet(
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<Option<MessageSnippet>, String> {
+    let svc = require_service(&state).await?;
+    svc.db()
+        .get_message_snippet(&message_id)
+        .await
+        .map(|opt| opt.map(|(kind, body, file_name)| MessageSnippet { kind, body, file_name }))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_saved_attachments(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<Vec<String>, String> {
+    let svc = require_service(&state).await?;
+    svc.db()
+        .list_saved_attachment_ids(&peer_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_missing_attachments(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<Vec<String>, String> {
+    let svc = require_service(&state).await?;
+    if cfg!(target_os = "android") {
+        return Ok(vec![]);
+    }
+    let rows = svc
+        .db()
+        .list_local_attachment_paths(&peer_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let missing = tokio::task::spawn_blocking(move || {
+        rows.into_iter()
+            .filter_map(|(id, path)| {
+                if !Path::new(&path).exists() {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(missing)
 }
 
 #[tauri::command]
@@ -415,9 +524,10 @@ async fn send_file(
     peer_id: String,
     file_path: String,
     caption: String,
+    reply_to_id: Option<String>,
 ) -> Result<MessageRecord, String> {
     let svc = require_service(&state).await?;
-    svc.send_file_message(&peer_id, &PathBuf::from(file_path), caption)
+    svc.send_file_message_with_reply(&peer_id, &PathBuf::from(file_path), caption, reply_to_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -695,7 +805,25 @@ async fn list_pending_update(
 #[tauri::command]
 async fn clear_pending_update(state: State<'_, AppState>) -> Result<(), String> {
     *state.pending_update.write().await = None;
+    if let Ok(svc) = require_service(&state).await {
+        let _ = svc.db().delete_setting("pending_incoming_update").await;
+    }
     Ok(())
+}
+
+#[tauri::command]
+async fn read_ota_metadata(apk_path: String) -> Result<Option<OtaSidecarMetadata>, String> {
+    let p = PathBuf::from(apk_path.trim());
+    if p.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("apk")) != Some(true) {
+        return Ok(None);
+    }
+    let sidecar = p.with_extension("json");
+    if !sidecar.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&sidecar).map_err(|e| e.to_string())?;
+    let meta: OtaSidecarMetadata = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    Ok(Some(meta))
 }
 
 #[tauri::command]
@@ -928,6 +1056,45 @@ async fn open_received_file(
 }
 
 #[tauri::command]
+async fn share_received_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    mime_type: Option<String>,
+) -> Result<(), String> {
+    let svc = require_service(&state).await?;
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Empty file path".to_string());
+    }
+    #[cfg(target_os = "android")]
+    {
+        if trimmed.starts_with("content://") {
+            let allowed = svc
+                .db()
+                .has_attachment_path(trimmed)
+                .await
+                .unwrap_or(false);
+            if !allowed {
+                return Err("Refusing to share unregistered content URI".to_string());
+            }
+        } else {
+            verify_allowed_local_path(&svc, trimmed).await?;
+        }
+        let bridge = app
+            .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+            .inner()
+            .clone();
+        return bridge.share_saved_uri(trimmed, mime_type.as_deref()).await;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, svc, mime_type);
+        Err("Native share sheet is only supported on Android".to_string())
+    }
+}
+
+#[tauri::command]
 async fn reveal_received_file(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -1040,6 +1207,7 @@ async fn get_desktop_prefs(state: State<'_, AppState>) -> Result<DesktopPrefs, S
     Ok(DesktopPrefs {
         minimize_to_tray: state.minimize_to_tray.load(Ordering::SeqCst),
         desktop_notifications: state.desktop_notifications.load(Ordering::SeqCst),
+        hide_notification_text: state.hide_notification_text.load(Ordering::SeqCst),
     })
 }
 
@@ -1048,8 +1216,11 @@ async fn set_desktop_prefs(
     state: State<'_, AppState>,
     minimize_to_tray: bool,
     desktop_notifications: bool,
+    hide_notification_text: Option<bool>,
 ) -> Result<DesktopPrefs, String> {
     let svc = require_service(&state).await?;
+    let hide = hide_notification_text
+        .unwrap_or_else(|| state.hide_notification_text.load(Ordering::SeqCst));
     svc.db()
         .set_setting("minimize_to_tray", if minimize_to_tray { "1" } else { "0" })
         .await
@@ -1061,13 +1232,19 @@ async fn set_desktop_prefs(
         )
         .await
         .map_err(|e| e.to_string())?;
+    svc.db()
+        .set_setting("hide_notification_text", if hide { "1" } else { "0" })
+        .await
+        .map_err(|e| e.to_string())?;
     state.minimize_to_tray.store(minimize_to_tray, Ordering::SeqCst);
     state
         .desktop_notifications
         .store(desktop_notifications, Ordering::SeqCst);
+    state.hide_notification_text.store(hide, Ordering::SeqCst);
     Ok(DesktopPrefs {
         minimize_to_tray,
         desktop_notifications,
+        hide_notification_text: hide,
     })
 }
 
@@ -1167,6 +1344,33 @@ async fn export_chat_history(
 }
 
 #[tauri::command]
+async fn import_chat_history(
+    state: State<'_, AppState>,
+    src_path: String,
+) -> Result<ImportChatResult, String> {
+    let svc = require_service(&state).await?;
+    let trimmed = src_path.trim();
+    if trimmed.is_empty() {
+        return Err("No backup file selected".to_string());
+    }
+    let raw = tokio::task::spawn_blocking({
+        let p = trimmed.to_string();
+        move || std::fs::read_to_string(&p)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("Could not read backup file: {e}"))?;
+    let envelope: ChatExportEnvelope =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid backup JSON: {e}"))?;
+    let imported_count = svc
+        .db()
+        .import_backup_data(&envelope.peers, &envelope.messages)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ImportChatResult { imported_count })
+}
+
+#[tauri::command]
 async fn install_pending_update(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -1190,14 +1394,22 @@ async fn install_pending_update(
             .updates_dir
             .map(PathBuf::from)
             .ok_or_else(|| "Android updates cache dir unavailable".to_string())?;
+        let expected_size = state
+            .pending_update
+            .read()
+            .await
+            .as_ref()
+            .filter(|o| o.blake3_hash == blake3_hash)
+            .map(|o| o.size_bytes);
         let apk_path = svc
-            .download_update_apk(&peer_id, &blake3_hash, &updates_dir)
+            .download_update_apk_with_size(&peer_id, &blake3_hash, &updates_dir, expected_size)
             .await
             .map_err(|e| e.to_string())?;
         let path_str = apk_path.to_string_lossy().to_string();
         bridge
             .install_apk(&path_str, version_code, expected_cert_sha256.as_deref())
             .await?;
+        let _ = svc.db().delete_setting("pending_incoming_update").await;
         return Ok(path_str);
     }
     #[cfg(not(target_os = "android"))]
@@ -1246,6 +1458,7 @@ pub fn run() {
         pending_update: Arc::new(RwLock::new(None)),
         minimize_to_tray: Arc::new(AtomicBool::new(true)),
         desktop_notifications: Arc::new(AtomicBool::new(true)),
+        hide_notification_text: Arc::new(AtomicBool::new(false)),
         is_quitting: Arc::new(AtomicBool::new(false)),
         no_tray,
     };
@@ -1338,13 +1551,7 @@ pub fn run() {
             }
             #[cfg(target_os = "android")]
             let _ = (start_hidden, no_tray);
-            let device_name = if cfg!(target_os = "windows") {
-                "Laptop · Windows"
-            } else if cfg!(target_os = "android") {
-                "Phone · Android"
-            } else {
-                "Laptop · Linux"
-            };
+            let device_name = suggest_default_device_name();
             let mut cfg = CoreConfig::default_for(device_name);
             cfg.listen_port = local_inbox_core::config::DEFAULT_LISTEN_PORT;
             cfg.require_pairing_approval = true;
@@ -1353,6 +1560,10 @@ pub fn run() {
             }
             if let Ok(dl_dir) = app.path().download_dir() {
                 cfg.download_dir = dl_dir.join("SuperSend");
+            }
+            #[cfg(target_os = "android")]
+            if let Ok(cache_dir) = app.path().app_cache_dir() {
+                cfg.preview_cache_dir = Some(cache_dir.join("preview_cache"));
             }
 
             let state_bg = app_state.clone();
@@ -1425,6 +1636,16 @@ pub fn run() {
                         .desktop_notifications
                         .store(v != "0", Ordering::SeqCst);
                 }
+                if let Ok(Some(v)) = service.db().get_setting("hide_notification_text").await {
+                    state_bg
+                        .hide_notification_text
+                        .store(v == "1", Ordering::SeqCst);
+                }
+                if let Ok(Some(raw_offer)) = service.db().get_setting("pending_incoming_update").await {
+                    if let Ok(offer) = serde_json::from_str::<PendingUpdateOffer>(&raw_offer) {
+                        *state_bg.pending_update.write().await = Some(offer);
+                    }
+                }
 
                 // Register Android SAF export hook & restore opt-in background listener.
                 #[cfg(target_os = "android")]
@@ -1476,22 +1697,98 @@ pub fn run() {
                 let active_service = service.clone();
                 let pending_update = state_bg.pending_update.clone();
 
+                // Decouple slow Android bridge / notification calls from the broadcast receiver loop
+                // so high-rate transfer progress ticks never cause BroadcastChannel Lagged drops.
                 #[cfg(target_os = "android")]
-                let mut last_fgs_count: usize = 0;
+                #[derive(Clone, Debug)]
+                struct FgsSnapshot {
+                    count: usize,
+                    label: Option<String>,
+                    bytes_done: u64,
+                    total_bytes: u64,
+                    speed_bps: u64,
+                    attachment_id: Option<String>,
+                }
                 #[cfg(target_os = "android")]
-                let android_bridge = handle
-                    .state::<android_bridge::AndroidBridge<tauri::Wry>>()
-                    .inner()
-                    .clone();
+                #[derive(Clone, Debug)]
+                struct NotifyTask {
+                    title: String,
+                    body: String,
+                    peer_id: Option<String>,
+                }
 
                 #[cfg(target_os = "android")]
-                let sync_fgs = |bridge: android_bridge::AndroidBridge<tauri::Wry>,
-                                count: usize,
-                                label: Option<&'static str>| async move {
-                    if let Err(e) = bridge.set_transfer_active(count > 0, count, label).await {
-                        tracing::warn!(%e, "failed to update foreground transfer service");
-                    }
+                let fgs_tx = {
+                    let android_bridge = handle
+                        .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+                        .inner()
+                        .clone();
+                    let (tx, mut fgs_rx) = tokio::sync::watch::channel(FgsSnapshot {
+                        count: 0,
+                        label: None,
+                        bytes_done: 0,
+                        total_bytes: 0,
+                        speed_bps: 0,
+                        attachment_id: None,
+                    });
+                    tauri::async_runtime::spawn(async move {
+                        let mut last_count = 0usize;
+                        let mut last_push = std::time::Instant::now() - std::time::Duration::from_secs(1);
+                        while fgs_rx.changed().await.is_ok() {
+                            let snap = fgs_rx.borrow().clone();
+                            let count_changed = snap.count != last_count;
+                            if !count_changed && snap.count > 0 && last_push.elapsed() < std::time::Duration::from_millis(350) {
+                                continue;
+                            }
+                            last_count = snap.count;
+                            last_push = std::time::Instant::now();
+                            if let Err(e) = android_bridge
+                                .set_transfer_active(
+                                    snap.count > 0,
+                                    snap.count,
+                                    snap.label.as_deref(),
+                                    snap.bytes_done,
+                                    snap.total_bytes,
+                                    snap.speed_bps,
+                                    snap.attachment_id.as_deref(),
+                                )
+                                .await
+                            {
+                                tracing::warn!(%e, "failed to update foreground transfer service");
+                            }
+                        }
+                        if last_count > 0 {
+                            let _ = android_bridge
+                                .set_transfer_active(false, 0, None, 0, 0, 0, None)
+                                .await;
+                        }
+                    });
+                    tx
                 };
+
+                #[cfg(target_os = "android")]
+                let notify_tx = {
+                    let android_bridge = handle
+                        .state::<android_bridge::AndroidBridge<tauri::Wry>>()
+                        .inner()
+                        .clone();
+                    let (tx, mut n_rx) = tokio::sync::mpsc::channel::<NotifyTask>(32);
+                    tauri::async_runtime::spawn(async move {
+                        while let Some(task) = n_rx.recv().await {
+                            let _ = android_bridge
+                                .show_incoming_notification(
+                                    &task.title,
+                                    &task.body,
+                                    task.peer_id.as_deref(),
+                                )
+                                .await;
+                        }
+                    });
+                    tx
+                };
+
+                #[cfg(target_os = "android")]
+                let mut last_active_snap: Option<FgsSnapshot> = None;
 
                 loop {
                     match rx.recv().await {
@@ -1506,7 +1803,7 @@ pub fn run() {
                                 ref file_name,
                             } = ev
                             {
-                                *pending_update.write().await = Some(PendingUpdateOffer {
+                                let offer = PendingUpdateOffer {
                                     peer_id: peer_id.clone(),
                                     version_name: version_name.clone(),
                                     version_code,
@@ -1514,63 +1811,131 @@ pub fn run() {
                                     blake3_hash: blake3_hash.clone(),
                                     abi: abi.clone(),
                                     file_name: file_name.clone(),
-                                });
+                                };
+                                if let Ok(raw) = serde_json::to_string(&offer) {
+                                    let svc_p = active_service.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let _ = svc_p.db().set_setting("pending_incoming_update", &raw).await;
+                                    });
+                                }
+                                *pending_update.write().await = Some(offer);
                             }
+
+                            // Immediately forward to WebView before any DB/notification work.
+                            let _ = handle.emit("inbox-event", ev.clone());
 
                             #[cfg(target_os = "android")]
                             {
                                 let count = active_service.active_transfer_count();
-                                let label = match &ev {
-                                    InboxEvent::TransferProgress { direction, .. } if count > 0 => {
-                                        Some(if direction == "send" {
-                                            "sending"
-                                        } else {
-                                            "receiving"
-                                        })
+                                let snap_opt = match &ev {
+                                    InboxEvent::TransferProgress {
+                                        direction,
+                                        bytes_done,
+                                        total_bytes,
+                                        speed_bps,
+                                        attachment_id,
+                                        ..
+                                    } if count > 0 => {
+                                        let s = FgsSnapshot {
+                                            count,
+                                            label: Some(if direction == "send" {
+                                                "sending".to_string()
+                                            } else {
+                                                "receiving".to_string()
+                                            }),
+                                            bytes_done: *bytes_done,
+                                            total_bytes: *total_bytes,
+                                            speed_bps: *speed_bps,
+                                            attachment_id: Some(attachment_id.clone()),
+                                        };
+                                        last_active_snap = Some(s.clone());
+                                        Some(s)
                                     }
-                                    _ if count > 0 => Some("active"),
-                                    _ => None,
+                                    _ if count > 0 => {
+                                        if let Some(prev) = last_active_snap.as_mut() {
+                                            if prev.count != count {
+                                                prev.count = count;
+                                                Some(prev.clone())
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            let s = FgsSnapshot {
+                                                count,
+                                                label: Some("active".to_string()),
+                                                bytes_done: 0,
+                                                total_bytes: 0,
+                                                speed_bps: 0,
+                                                attachment_id: None,
+                                            };
+                                            last_active_snap = Some(s.clone());
+                                            Some(s)
+                                        }
+                                    }
+                                    _ => {
+                                        if last_active_snap.take().is_some() {
+                                            Some(FgsSnapshot {
+                                                count: 0,
+                                                label: None,
+                                                bytes_done: 0,
+                                                total_bytes: 0,
+                                                speed_bps: 0,
+                                                attachment_id: None,
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    }
                                 };
-                                if (count > 0) != (last_fgs_count > 0) || count != last_fgs_count {
-                                    last_fgs_count = count;
-                                    sync_fgs(android_bridge.clone(), count, label).await;
+                                if let Some(snap) = snap_opt {
+                                    let _ = fgs_tx.send(snap);
                                 }
-                                match &ev {
+
+                                let hide_text = state_bg.hide_notification_text.load(Ordering::SeqCst);
+                                match ev {
                                     InboxEvent::MessageReceived {
                                         message_id,
                                         peer_id,
                                         kind,
                                     } => {
-                                        let sender = active_service
-                                            .db()
-                                            .get_peer(peer_id)
-                                            .await
-                                            .ok()
-                                            .flatten()
-                                            .map(|p| p.display_name)
-                                            .unwrap_or_else(|| "Paired device".to_string());
-                                        let snippet = if kind == "text" || kind == "url" || kind == "code" {
-                                            active_service
+                                        let svc_n = active_service.clone();
+                                        let n_tx = notify_tx.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            let sender = svc_n
                                                 .db()
-                                                .list_messages(peer_id, None, 30)
+                                                .get_peer(&peer_id)
                                                 .await
                                                 .ok()
-                                                .and_then(|msgs| {
-                                                    msgs.into_iter().find(|m| &m.id == message_id)
-                                                })
-                                                .map(|m| m.body.trim().chars().take(120).collect::<String>())
-                                                .filter(|s| !s.is_empty())
-                                                .unwrap_or_else(|| "New encrypted message".to_string())
-                                        } else {
-                                            "Incoming file received".to_string()
-                                        };
-                                        let _ = android_bridge
-                                            .show_incoming_notification(
-                                                &sender,
-                                                &snippet,
-                                                Some(peer_id.as_str()),
-                                            )
-                                            .await;
+                                                .flatten()
+                                                .map(|p| p.display_name)
+                                                .unwrap_or_else(|| "Paired device".to_string());
+                                            let body = if hide_text {
+                                                if kind == "text" || kind == "url" || kind == "code" {
+                                                    "New encrypted message".to_string()
+                                                } else {
+                                                    "Incoming file received".to_string()
+                                                }
+                                            } else {
+                                                match svc_n.db().get_message_snippet(&message_id).await.ok().flatten() {
+                                                    Some((_, text, first_file)) => {
+                                                        let trimmed = text.trim();
+                                                        if !trimmed.is_empty() {
+                                                            trimmed.chars().take(120).collect::<String>()
+                                                        } else if let Some(fname) = first_file {
+                                                            format!("Sent {fname}")
+                                                        } else {
+                                                            "New encrypted message".to_string()
+                                                        }
+                                                    }
+                                                    None => "New encrypted message".to_string(),
+                                                }
+                                            };
+                                            let _ = n_tx.try_send(NotifyTask {
+                                                title: sender,
+                                                body,
+                                                peer_id: Some(peer_id),
+                                            });
+                                        });
                                     }
                                     InboxEvent::TransferCompleted {
                                         attachment_id,
@@ -1578,17 +1943,36 @@ pub fn run() {
                                         avg_mbps,
                                         ..
                                     } if !local_path.is_empty() && !attachment_id.starts_with("update:") => {
-                                        let name = Path::new(local_path)
-                                            .file_name()
-                                            .map(|n| n.to_string_lossy().to_string())
-                                            .unwrap_or_else(|| "file".to_string());
-                                        let _ = android_bridge
-                                            .show_incoming_notification(
-                                                "Super Send · File Saved",
-                                                &format!("{name} ({avg_mbps:.1} Mbps)"),
-                                                None,
-                                            )
-                                            .await;
+                                        let svc_n = active_service.clone();
+                                        let n_tx = notify_tx.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            let lookup = svc_n
+                                                .db()
+                                                .find_peer_and_file_name_for_attachment(&attachment_id)
+                                                .await
+                                                .ok()
+                                                .flatten();
+                                            let (peer_id_opt, file_name) = match lookup {
+                                                Some((pid, fname)) => (Some(pid), fname),
+                                                None => {
+                                                    let fallback = Path::new(&local_path)
+                                                        .file_name()
+                                                        .map(|n| n.to_string_lossy().to_string())
+                                                        .unwrap_or_else(|| "file".to_string());
+                                                    (None, fallback)
+                                                }
+                                            };
+                                            let body = if hide_text {
+                                                format!("File saved ({avg_mbps:.1} Mbps)")
+                                            } else {
+                                                format!("{file_name} ({avg_mbps:.1} Mbps)")
+                                            };
+                                            let _ = n_tx.try_send(NotifyTask {
+                                                title: "Super Send · File Saved".to_string(),
+                                                body,
+                                                peer_id: peer_id_opt,
+                                            });
+                                        });
                                     }
                                     _ => {}
                                 }
@@ -1603,28 +1987,53 @@ pub fn run() {
                                     })
                                     .unwrap_or(true);
                                 if should_notify {
-                                    use tauri_plugin_notification::NotificationExt;
-                                    match &ev {
-                                        InboxEvent::MessageReceived { peer_id, kind, .. } => {
-                                            let sender = active_service
-                                                .db()
-                                                .get_peer(peer_id)
-                                                .await
-                                                .ok()
-                                                .flatten()
-                                                .map(|p| p.display_name)
-                                                .unwrap_or_else(|| "Paired device".to_string());
-                                            let body = if kind == "text" || kind == "url" || kind == "code" {
-                                                "New encrypted message"
-                                            } else {
-                                                "Incoming file received"
-                                            };
-                                            let _ = handle
-                                                .notification()
-                                                .builder()
-                                                .title(format!("Super Send · {sender}"))
-                                                .body(body)
-                                                .show();
+                                    let hide_text = state_bg.hide_notification_text.load(Ordering::SeqCst);
+                                    let h = handle.clone();
+                                    let svc_n = active_service.clone();
+                                    match ev {
+                                        InboxEvent::MessageReceived {
+                                            message_id,
+                                            peer_id,
+                                            kind,
+                                        } => {
+                                            tauri::async_runtime::spawn(async move {
+                                                use tauri_plugin_notification::NotificationExt;
+                                                let sender = svc_n
+                                                    .db()
+                                                    .get_peer(&peer_id)
+                                                    .await
+                                                    .ok()
+                                                    .flatten()
+                                                    .map(|p| p.display_name)
+                                                    .unwrap_or_else(|| "Paired device".to_string());
+                                                let body = if hide_text {
+                                                    if kind == "text" || kind == "url" || kind == "code" {
+                                                        "New encrypted message".to_string()
+                                                    } else {
+                                                        "Incoming file received".to_string()
+                                                    }
+                                                } else {
+                                                    match svc_n.db().get_message_snippet(&message_id).await.ok().flatten() {
+                                                        Some((_, text, first_file)) => {
+                                                            let trimmed = text.trim();
+                                                            if !trimmed.is_empty() {
+                                                                trimmed.chars().take(120).collect::<String>()
+                                                            } else if let Some(fname) = first_file {
+                                                                format!("Sent {fname}")
+                                                            } else {
+                                                                "New encrypted message".to_string()
+                                                            }
+                                                        }
+                                                        None => "New encrypted message".to_string(),
+                                                    }
+                                                };
+                                                let _ = h
+                                                    .notification()
+                                                    .builder()
+                                                    .title(format!("Super Send · {sender}"))
+                                                    .body(body)
+                                                    .show();
+                                            });
                                         }
                                         InboxEvent::TransferCompleted {
                                             attachment_id,
@@ -1632,33 +2041,52 @@ pub fn run() {
                                             avg_mbps,
                                             ..
                                         } if !local_path.is_empty() && !attachment_id.starts_with("update:") => {
-                                            let name = Path::new(local_path)
-                                                .file_name()
-                                                .map(|n| n.to_string_lossy().to_string())
-                                                .unwrap_or_else(|| "file".to_string());
-                                            let _ = handle
-                                                .notification()
-                                                .builder()
-                                                .title("Super Send · Saved")
-                                                .body(format!("{name} ({avg_mbps:.1} Mbps)"))
-                                                .show();
+                                            tauri::async_runtime::spawn(async move {
+                                                use tauri_plugin_notification::NotificationExt;
+                                                let name = svc_n
+                                                    .db()
+                                                    .find_peer_and_file_name_for_attachment(&attachment_id)
+                                                    .await
+                                                    .ok()
+                                                    .flatten()
+                                                    .map(|(_, f)| f)
+                                                    .or_else(|| {
+                                                        Path::new(&local_path)
+                                                            .file_name()
+                                                            .map(|n| n.to_string_lossy().to_string())
+                                                    })
+                                                    .unwrap_or_else(|| "file".to_string());
+                                                let body = if hide_text {
+                                                    format!("File saved ({avg_mbps:.1} Mbps)")
+                                                } else {
+                                                    format!("{name} ({avg_mbps:.1} Mbps)")
+                                                };
+                                                let _ = h
+                                                    .notification()
+                                                    .builder()
+                                                    .title("Super Send · Saved")
+                                                    .body(body)
+                                                    .show();
+                                            });
                                         }
                                         _ => {}
                                     }
                                 }
                             }
-                            let _ = handle.emit("inbox-event", ev);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "event stream lagged; resyncing state");
                             #[cfg(target_os = "android")]
                             {
                                 let count = active_service.active_transfer_count();
-                                if (count > 0) != (last_fgs_count > 0) || count != last_fgs_count {
-                                    last_fgs_count = count;
-                                    let label = if count > 0 { Some("active") } else { None };
-                                    sync_fgs(android_bridge.clone(), count, label).await;
-                                }
+                                let _ = fgs_tx.send(FgsSnapshot {
+                                    count,
+                                    label: if count > 0 { Some("active".to_string()) } else { None },
+                                    bytes_done: 0,
+                                    total_bytes: 0,
+                                    speed_bps: 0,
+                                    attachment_id: None,
+                                });
                             }
                             continue;
                         }
@@ -1666,11 +2094,6 @@ pub fn run() {
                     }
                 }
 
-                #[cfg(target_os = "android")]
-                if last_fgs_count > 0 {
-                    let _ = android_bridge.set_transfer_active(false, 0, None).await;
-                }
-                #[cfg(not(target_os = "android"))]
                 let _ = active_service;
             });
 
@@ -1691,6 +2114,9 @@ pub fn run() {
             list_peers,
             list_messages,
             list_messages_tab,
+            get_message_snippet,
+            list_saved_attachments,
+            check_missing_attachments,
             search_messages,
             search_messages_tab,
             delete_message,
@@ -1716,6 +2142,7 @@ pub fn run() {
             stage_content_uri,
             list_pending_update,
             clear_pending_update,
+            read_ota_metadata,
             get_app_version,
             can_install_updates,
             open_install_permission_settings,
@@ -1727,6 +2154,7 @@ pub fn run() {
             open_download_dir,
             pick_android_save_dir,
             open_received_file,
+            share_received_file,
             reveal_received_file,
             get_temp_cache_size,
             clear_temp_cache,
@@ -1739,6 +2167,7 @@ pub fn run() {
             complete_onboarding,
             should_skip_onboarding_flag,
             export_chat_history,
+            import_chat_history,
         ])
         .run(tauri::generate_context!())
         .expect("error running Super Send");

@@ -90,6 +90,9 @@ pub struct CoreConfig {
     pub auto_accept_max_bytes: Option<u64>,
     /// Interval in seconds for automatic `iroh-blobs` garbage collection of deleted messages.
     pub gc_interval_secs: u64,
+    /// Optional override for temporary preview cache directory (used on Android to share `ctx.cacheDir/preview_cache`).
+    #[serde(default)]
+    pub preview_cache_dir: Option<PathBuf>,
     /// Require explicit user approval (showing the 6-digit SAS code) on the QR-displaying
     /// device before trusting an incoming `PairRequest`. Enabled in the desktop/mobile app.
     #[serde(default)]
@@ -110,7 +113,9 @@ impl CoreConfig {
     }
 
     pub fn preview_cache_dir(&self) -> PathBuf {
-        self.data_dir.join("preview_cache")
+        self.preview_cache_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("preview_cache"))
     }
 
     pub fn default_for(display_name: impl Into<String>) -> Self {
@@ -134,6 +139,7 @@ impl CoreConfig {
             auto_accept_paired: false,
             auto_accept_max_bytes: None,
             gc_interval_secs: 10,
+            preview_cache_dir: None,
             require_pairing_approval: false,
         }
     }

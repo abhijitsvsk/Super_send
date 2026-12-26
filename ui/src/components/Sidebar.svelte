@@ -73,7 +73,7 @@
         </button>
       {/if}
     {:else}
-      {#each store.peers as peer (peer.node_id)}
+      {#each store.sortedPeers as peer (peer.node_id)}
         {@const online = Boolean(store.onlineMap[peer.node_id])}
         {@const unread = store.unreadByPeer[peer.node_id] ?? 0}
         {@const summary = store.summariesByPeer[peer.node_id]}
@@ -94,6 +94,13 @@
               class:online
               aria-label={online ? "Online" : "Offline"}
             ></span>
+            {#if isCollapsed && (needsRepair || unread > 0)}
+              <span
+                class="rail-alert-dot"
+                class:repair={needsRepair}
+                aria-label={needsRepair ? "Needs re-pair" : `${unread} unread`}
+              ></span>
+            {/if}
           </div>
           {#if !isCollapsed}
             <div class="row-body">
@@ -103,7 +110,7 @@
                   {#if needsRepair}
                     <span class="repair-pill">Re-pair</span>
                   {:else}
-                    {online ? "Online" : formatRelativeTime(peer.last_seen_at)}
+                    {online ? "Online" : formatRelativeTime(summary?.last_at ?? peer.last_seen_at)}
                   {/if}
                 </span>
               </div>
@@ -378,6 +385,20 @@
   }
   .presence-dot.online {
     background: var(--status-online);
+  }
+
+  .rail-alert-dot {
+    position: absolute;
+    right: -2px;
+    top: -2px;
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 2px solid var(--bg-sidebar);
+  }
+  .rail-alert-dot.repair {
+    background: var(--status-error);
   }
 
   .row-body {

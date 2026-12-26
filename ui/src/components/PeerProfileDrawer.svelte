@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
+  import OtaSender from "./OtaSender.svelte";
   import { store } from "../lib/store.svelte";
   import { api } from "../lib/api";
   import {
@@ -24,13 +25,6 @@
   let diagnosing = $state(false);
   let diag = $state<PeerDiagnostics | null>(null);
   let confirmUnpair = $state(false);
-
-  // Desktop -> Android local OTA push state
-  let otaApkPath = $state("");
-  let otaVerName = $state("1.0.0");
-  let otaVerCode = $state("1010");
-  let otaAbi = $state("arm64-v8a");
-  let otaSending = $state(false);
 
   let lastPeerId = "";
   $effect(() => {
@@ -120,33 +114,6 @@
       store.toast("Device unpaired", "success", 2200);
     } catch (e) {
       store.toast(`Unpair failed: ${String(e)}`, "error");
-    }
-  }
-
-  async function pickOtaApk() {
-    try {
-      const file = await api.pickApkFile();
-      if (file) otaApkPath = file;
-    } catch (e) {
-      store.toast(`Picker error: ${String(e)}`, "error");
-    }
-  }
-
-  async function sendOtaOffer() {
-    if (!peer) return;
-    const code = Number.parseInt(otaVerCode, 10);
-    if (!otaApkPath || !Number.isFinite(code) || code <= 0) {
-      store.toast("Select an APK file and valid version code.", "error");
-      return;
-    }
-    otaSending = true;
-    try {
-      await api.offerAndroidUpdate(peer.node_id, otaApkPath, otaVerName.trim(), code, otaAbi);
-      store.toast("Update offer sent to phone", "success", 3200);
-    } catch (e) {
-      store.toast(`OTA offer failed: ${String(e)}`, "error", 4500);
-    } finally {
-      otaSending = false;
     }
   }
 
@@ -310,32 +277,7 @@
         {#if !store.isAndroid && peer.device_kind.toLowerCase() === "android"}
           <section>
             <h4>Send App Update (Local Wi-Fi)</h4>
-            <p class="muted">Push a signed APK straight to {peer.display_name} with zero internet.</p>
-            <div class="ota-form">
-              <div class="field-row">
-                <input
-                  type="text"
-                  placeholder="Select .apk file…"
-                  bind:value={otaApkPath}
-                  readonly
-                />
-                <button type="button" class="btn-secondary" onclick={pickOtaApk}>
-                  Browse
-                </button>
-              </div>
-              <div class="grid-3">
-                <input type="text" bind:value={otaVerName} placeholder="1.0.0" aria-label="Version name" />
-                <input type="text" class="tabular" bind:value={otaVerCode} placeholder="1010" aria-label="Version code" />
-                <select bind:value={otaAbi} aria-label="ABI">
-                  <option value="arm64-v8a">arm64-v8a</option>
-                  <option value="universal">universal</option>
-                </select>
-              </div>
-              <button type="button" class="btn-primary" disabled={otaSending} onclick={sendOtaOffer}>
-                <Icon name="upload" size={15} />
-                {otaSending ? "Sending offer…" : "Send Update to Phone"}
-              </button>
-            </div>
+            <OtaSender fixedPeerId={peer.node_id} targetLabel={peer.display_name} />
           </section>
         {/if}
 
@@ -630,18 +572,6 @@
     gap: 10px;
     font-size: 11.5px;
     color: var(--ink-muted);
-  }
-
-  .ota-form {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin-top: 8px;
-  }
-  .grid-3 {
-    display: grid;
-    grid-template-columns: 1fr 1fr 1.1fr;
-    gap: 6px;
   }
 
   .btn-primary,

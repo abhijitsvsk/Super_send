@@ -108,6 +108,7 @@ export type InboxEvent =
       expires_in_secs: number;
     }
   | { event: "peer_paired"; node_id: string; display_name: string; sas?: string | null }
+  | { event: "peer_renamed"; node_id: string; display_name: string }
   | { event: "peer_online"; node_id: string; display_name: string }
   | { event: "peer_needs_repair"; peer_id: string; peer_name: string; reason: string }
   | { event: "message_received"; message_id: string; peer_id: string; kind: string }
@@ -122,8 +123,14 @@ export type InboxEvent =
       elapsed_ms: number;
       avg_mbps: number;
     }
-  | { event: "transfer_failed"; transfer_id: string; error: string }
+  | { event: "transfer_failed"; transfer_id: string; attachment_id: string; error: string }
   | { event: "transfer_cancelled"; transfer_id: string; attachment_id: string }
+  | {
+      event: "transfer_saved_on_peer";
+      peer_id: string;
+      attachment_id: string;
+      blake3_hash: string;
+    }
   | { event: "peer_downloaded_file"; peer_id: string; blake3_hash: string }
   | ({ event: "update_available" } & PendingUpdateOffer);
 
@@ -131,6 +138,8 @@ export interface ToastItem {
   id: number;
   kind: "info" | "success" | "error";
   text: string;
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 export interface PairResult {
@@ -164,6 +173,25 @@ export interface StorageSettings {
 export interface DesktopPrefs {
   minimize_to_tray: boolean;
   desktop_notifications: boolean;
+  hide_notification_text: boolean;
+}
+
+export interface MessageSnippet {
+  kind: string;
+  body: string;
+  file_name: string | null;
+}
+
+export interface ImportChatResult {
+  imported_count: number;
+}
+
+export interface OtaSidecarMetadata {
+  version_name: string;
+  version_code: number;
+  abi: string;
+  file_name: string | null;
+  size_bytes: number | null;
 }
 
 export interface ExportChatResult {

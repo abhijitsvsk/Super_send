@@ -18,12 +18,21 @@
     const staged = store.stagedFiles;
     if ((!body && staged.length === 0) || sending) return;
     sending = true;
+    const replyId = store.replyTo?.id ?? null;
     if (staged.length > 0) {
       const paths = staged.map((f) => f.path);
-      store.clearStagedFiles();
-      text = "";
-      if (textarea) textarea.style.height = "auto";
-      await store.sendFilePaths(paths, body);
+      const { sentCount, failedPaths } = await store.sendFilePaths(paths, body, replyId);
+      const failedSet = new Set(failedPaths);
+      for (const item of staged) {
+        if (!failedSet.has(item.path)) {
+          store.removeStagedFile(item.path);
+        }
+      }
+      if (sentCount > 0) {
+        text = "";
+        store.replyTo = null;
+        if (textarea) textarea.style.height = "auto";
+      }
       sending = false;
       return;
     }

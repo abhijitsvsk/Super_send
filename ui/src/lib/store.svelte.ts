@@ -9,6 +9,7 @@ import type {
   FilterTab,
   InboxEvent,
   MessageRecord,
+  MessageSnippet,
   PairingApprovalRequest,
   PeerChatSummary,
   PeerRecord,
@@ -23,6 +24,34 @@ import type {
 
 const THEME_KEY = "supersend.theme";
 const SIDEBAR_KEY = "supersend.sidebar_collapsed";
+const UNREAD_KEY = "supersend.unread_by_peer";
+const PAGE_SIZE = 250;
+const MAX_CLOCK_SKEW_MS = 5 * 60_000;
+
+function loadInitialUnread(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(UNREAD_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+        out[k] = Math.floor(v);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveUnread(map: Record<string, number>) {
+  try {
+    localStorage.setItem(UNREAD_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage failures
+  }
+}
 
 function loadInitialTheme(): ThemeMode {
   try {
@@ -64,20 +93,27 @@ class AppStore {
   desktopPrefs = $state<DesktopPrefs>({
     minimize_to_tray: true,
     desktop_notifications: true,
+    hide_notification_text: false,
   });
 
   peers = $state<PeerRecord[]>([]);
   summariesByPeer = $state<Record<string, PeerChatSummary>>({});
-  unreadByPeer = $state<Record<string, number>>({});
+  unreadByPeer = $state<Record<string, number>>(loadInitialUnread());
   onlineMap = $state<Record<string, boolean>>({});
   repairNeededByPeer = $state<Record<string, string>>({});
   failedTransfers = $state<Record<string, string>>({});
+  savedAttachments = $state<Record<string, boolean>>({});
+  missingAttachments = $state<Record<string, boolean>>({});
+  replySnippets = $state<Record<string, MessageSnippet>>({});
   activePeerId = $state<string | null>(null);
   filterTab = $state<FilterTab>("all");
   searchQuery = $state("");
   searchOpen = $state(false);
   messages = $state<MessageRecord[]>([]);
+  hasMoreMessages = $state(false);
+  loadingOlder = $state(false);
   loadingMessages = $state(false);
+  lastListOp = $state<"replace" | "append" | "prepend" | "delete">("replace");
 
   pendingShares = $state<SharedItem[]>([]);
   stagedFiles = $state<{ path: string; name: string; previewUrl?: string }[]>([]);
@@ -117,10 +153,20 @@ class AppStore {
   private approvalTimer: ReturnType<typeof setTimeout> | null = null;
   private lastVisibilityRefreshAt = 0;
   private offlineBackoffByPeer: Record<string, { fails: number; nextCheckAt: number }> = {};
+  private pendingDeletes = new Map<string, { timer: ReturnType<typeof setTimeout>; msg: MessageRecord }>();
   private unlisteners: Array<() => void> = [];
 
   get isAndroid(): boolean {
     return this.device?.platform === "android";
+  }
+
+  get sortedPeers(): PeerRecord[] {
+    const maxTs = Date.now() + MAX_CLOCK_SKEW_MS;
+    const score = (p: PeerRecord): number => {
+      const raw = this.summariesByPeer[p.node_id]?.last_at ?? p.last_seen_at ?? p.paired_at ?? 0;
+      return Math.min(raw, maxTs);
+    };
+    return [...this.peers].sort((a, b) => score(b) - score(a));
   }
 
   get activePeer(): PeerRecord | null {
@@ -155,12 +201,24 @@ class AppStore {
     }
   }
 
-  toast(text: string, kind: ToastItem["kind"] = "info", durationMs = 3200) {
+  toast(
+    text: string,
+    kind: ToastItem["kind"] = "info",
+    durationMs = 3200,
+    action?: { label: string; onAction: () => void },
+  ) {
     const id = this.nextToastId++;
-    this.toasts = [...this.toasts.slice(-3), { id, kind, text }];
+    this.toasts = [
+      ...this.toasts.slice(-3),
+      { id, kind, text, actionLabel: action?.label, onAction: action?.onAction },
+    ];
     setTimeout(() => {
       this.toasts = this.toasts.filter((t) => t.id !== id);
     }, durationMs);
+  }
+
+  dismissToast(id: number) {
+    this.toasts = this.toasts.filter((t) => t.id !== id);
   }
 
   async init() {
@@ -193,6 +251,15 @@ class AppStore {
       if (!this.ready) return;
       void api.pokeDiscovery().catch(() => {});
       void this.refreshPeerStatuses();
+    });
+    window.addEventListener("supersend-cancel-transfer", (e: Event) => {
+      const attId = (e as CustomEvent<{ attachmentId?: string }>).detail?.attachmentId;
+      if (attId) {
+        void this.cancelTransfer(attId);
+      }
+    });
+    window.addEventListener("beforeunload", () => {
+      this.flushPendingDeletes();
     });
     window.addEventListener("supersend-update-status", (e: Event) => {
       const detail = (e as CustomEvent<{ status: string; message: string }>).detail;
@@ -242,11 +309,20 @@ class AppStore {
   }
 
   destroy() {
+    this.flushPendingDeletes();
     for (const u of this.unlisteners) u();
     this.unlisteners = [];
     if (this.onlineTimer) clearInterval(this.onlineTimer);
     if (this.searchTimer) clearTimeout(this.searchTimer);
     if (this.approvalTimer) clearTimeout(this.approvalTimer);
+  }
+
+  private flushPendingDeletes() {
+    for (const [id, entry] of this.pendingDeletes.entries()) {
+      clearTimeout(entry.timer);
+      void api.deleteMessage(id).catch(() => {});
+    }
+    this.pendingDeletes.clear();
   }
 
   async respondPairingApproval(approved: boolean) {
@@ -300,6 +376,7 @@ class AppStore {
       ]);
       this.device = info;
       this.peers = peers;
+      this.pruneUnread(peers);
       this.appVersion = ver;
       this.autoAcceptPolicy = autoPolicy;
       if (updateOffer) this.pendingUpdate = updateOffer;
@@ -317,7 +394,7 @@ class AppStore {
         this.activePeerId = pendingOpenPeer;
         this.mobileChatOpen = true;
       } else if (!this.activePeerId && peers.length > 0) {
-        this.activePeerId = peers[0].node_id;
+        this.activePeerId = this.sortedPeers[0]?.node_id ?? peers[0].node_id;
       }
 
       if (peers.length > 0 && !onboardingDone) {
@@ -393,17 +470,35 @@ class AppStore {
     }
   }
 
+  private pruneUnread(peers: PeerRecord[]) {
+    const valid = new Set(peers.map((p) => p.node_id));
+    let changed = false;
+    const next: Record<string, number> = {};
+    for (const [k, v] of Object.entries(this.unreadByPeer)) {
+      if (valid.has(k) && v > 0) {
+        next[k] = v;
+      } else {
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.unreadByPeer = next;
+      saveUnread(next);
+    }
+  }
+
   async refreshPeers() {
     try {
       this.peers = await api.listPeers();
+      this.pruneUnread(this.peers);
       if (!this.activePeerId && this.peers.length > 0) {
-        this.activePeerId = this.peers[0].node_id;
+        this.activePeerId = this.sortedPeers[0]?.node_id ?? this.peers[0].node_id;
         await this.loadMessages();
       } else if (
         this.activePeerId &&
         !this.peers.some((p) => p.node_id === this.activePeerId)
       ) {
-        this.activePeerId = this.peers[0]?.node_id ?? null;
+        this.activePeerId = this.sortedPeers[0]?.node_id ?? null;
         await this.loadMessages();
       }
       void this.refreshPeerStatuses();
@@ -445,12 +540,14 @@ class AppStore {
     this.activePeerId = peerId;
     this.mobileChatOpen = Boolean(peerId);
     this.replyTo = null;
+    this.hasMoreMessages = false;
     if (peerId && this.unreadByPeer[peerId]) {
       const next = { ...this.unreadByPeer };
       delete next[peerId];
       this.unreadByPeer = next;
+      saveUnread(next);
     }
-    await this.loadMessages();
+    await this.loadMessages("replace");
     if (peerId) {
       void api.syncPeer(peerId).catch(() => {});
     }
@@ -459,34 +556,116 @@ class AppStore {
   async setTab(tab: FilterTab) {
     if (this.filterTab === tab) return;
     this.filterTab = tab;
-    await this.loadMessages();
+    await this.loadMessages("replace");
   }
 
   setSearch(query: string) {
     this.searchQuery = query;
     if (this.searchTimer) clearTimeout(this.searchTimer);
     this.searchTimer = setTimeout(() => {
-      void this.loadMessages();
+      void this.loadMessages("replace");
     }, 120);
   }
 
-  async loadMessages() {
+  async loadMessages(op: "replace" | "append" = "replace") {
     if (!this.ready) return;
     if (!this.activePeerId) {
       this.messages = [];
+      this.hasMoreMessages = false;
+      this.savedAttachments = {};
+      this.missingAttachments = {};
       return;
     }
+    const peerId = this.activePeerId;
     this.loadingMessages = true;
     try {
       const q = this.searchQuery.trim();
       const rows = q
-        ? await api.searchMessagesTab(this.activePeerId, q, this.filterTab, 250)
-        : await api.listMessagesTab(this.activePeerId, this.filterTab, 250);
-      this.messages = rows;
+        ? await api.searchMessagesTab(peerId, q, this.filterTab, PAGE_SIZE)
+        : await api.listMessagesTab(peerId, this.filterTab, PAGE_SIZE);
+      if (this.activePeerId !== peerId) return;
+      const filtered =
+        this.pendingDeletes.size > 0
+          ? rows.filter((m) => !this.pendingDeletes.has(m.id))
+          : rows;
+      this.lastListOp = op;
+      if (op === "append" && !q && this.messages.length > PAGE_SIZE) {
+        // Preserve already-paginated older messages when merging fresh tail rows.
+        const freshById = new Map(filtered.map((m) => [m.id, m]));
+        const keptOlder = this.messages.filter(
+          (m) => !freshById.has(m.id) && !this.pendingDeletes.has(m.id),
+        );
+        this.messages = [...keptOlder, ...filtered].sort(
+          (a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id),
+        );
+      } else {
+        this.messages = filtered;
+        this.hasMoreMessages = !q && rows.length >= PAGE_SIZE;
+      }
+
+      // Load saved-on-peer receipts + desktop missing-source indicators in parallel.
+      const [savedIds, missingIds] = await Promise.all([
+        api.listSavedAttachments(peerId).catch((): string[] => []),
+        !this.isAndroid ? api.checkMissingAttachments(peerId).catch((): string[] => []) : Promise.resolve([]),
+      ]);
+      if (this.activePeerId !== peerId) return;
+      const sMap: Record<string, boolean> = {};
+      for (const id of savedIds) sMap[id] = true;
+      this.savedAttachments = sMap;
+      const mMap: Record<string, boolean> = {};
+      for (const id of missingIds) mMap[id] = true;
+      this.missingAttachments = mMap;
     } catch (e) {
       this.toast(`Load failed: ${String(e)}`, "error");
     } finally {
       this.loadingMessages = false;
+    }
+  }
+
+  async loadOlderMessages(): Promise<boolean> {
+    if (!this.ready || !this.activePeerId || !this.hasMoreMessages || this.loadingOlder) {
+      return false;
+    }
+    const oldest = this.messages[0];
+    if (!oldest) {
+      this.hasMoreMessages = false;
+      return false;
+    }
+    const peerId = this.activePeerId;
+    this.loadingOlder = true;
+    try {
+      const older = await api.listMessagesTab(
+        peerId,
+        this.filterTab,
+        PAGE_SIZE,
+        oldest.created_at,
+        oldest.id,
+      );
+      if (this.activePeerId !== peerId) return false;
+      const seen = new Set(this.messages.map((m) => m.id));
+      const uniqueOlder = older.filter((m) => !seen.has(m.id) && !this.pendingDeletes.has(m.id));
+      this.lastListOp = "prepend";
+      this.messages = [...uniqueOlder, ...this.messages];
+      this.hasMoreMessages = older.length >= PAGE_SIZE;
+      return uniqueOlder.length > 0;
+    } catch (e) {
+      this.toast(`Could not load older messages: ${String(e)}`, "error");
+      return false;
+    } finally {
+      this.loadingOlder = false;
+    }
+  }
+
+  async ensureReplySnippet(replyId: string) {
+    if (!replyId || this.replySnippets[replyId]) return;
+    if (this.messages.some((m) => m.id === replyId)) return;
+    try {
+      const snip = await api.getMessageSnippet(replyId);
+      if (snip) {
+        this.replySnippets = { ...this.replySnippets, [replyId]: snip };
+      }
+    } catch {
+      // ignore
     }
   }
 
@@ -497,7 +676,7 @@ class AppStore {
       const replyId = this.replyTo?.id ?? null;
       await api.sendText(this.activePeerId, trimmed, replyId);
       this.replyTo = null;
-      await this.loadMessages();
+      await this.loadMessages("append");
       void this.refreshSummaries();
       return true;
     } catch (e) {
@@ -507,7 +686,7 @@ class AppStore {
   }
 
   stageFiles(paths: string[], previewUrls: Record<string, string> = {}) {
-    if (paths.length === 0) return;
+    if (!this.activePeerId || paths.length === 0) return;
     const existing = new Set(this.stagedFiles.map((f) => f.path));
     const additions: { path: string; name: string; previewUrl?: string }[] = [];
     for (const rawPath of paths) {
@@ -540,12 +719,20 @@ class AppStore {
     this.stagedFiles = [];
   }
 
-  async sendFilePaths(paths: string[], caption = "") {
+  async sendFilePaths(
+    paths: string[],
+    caption = "",
+    replyToId: string | null = null,
+  ): Promise<{ sentCount: number; failedPaths: string[] }> {
     if (!this.activePeerId) {
       this.toast("Pair a device first to send files.", "error");
       this.pairingOpen = true;
-      return;
+      return { sentCount: 0, failedPaths: [...paths] };
     }
+    let sentCount = 0;
+    const failedPaths: string[] = [];
+    let currentCaption = caption;
+    let currentReplyId = replyToId;
     for (const rawPath of paths) {
       try {
         let localPath = rawPath;
@@ -553,31 +740,75 @@ class AppStore {
           const staged = await api.stageContentUri(rawPath);
           if (!staged.path) {
             this.toast("Could not read selected file", "error");
+            failedPaths.push(rawPath);
             continue;
           }
           localPath = staged.path;
         }
-        const sent = await api.sendFile(this.activePeerId, localPath, caption);
-        caption = "";
-        await this.loadMessages();
+        const sent = await api.sendFile(
+          this.activePeerId,
+          localPath,
+          currentCaption,
+          currentReplyId,
+        );
+        currentCaption = "";
+        currentReplyId = null;
+        sentCount += 1;
+        await this.loadMessages("append");
         void this.refreshSummaries();
         if (sent.delivery_state === "queued" && !this.onlineMap[this.activePeerId]) {
           this.toast("Queued — will send automatically when device reconnects", "info", 2800);
         }
       } catch (e) {
+        failedPaths.push(rawPath);
         this.toast(`File send failed: ${String(e)}`, "error");
       }
     }
+    return { sentCount, failedPaths };
   }
 
   async deleteMessage(messageId: string) {
-    try {
-      await api.deleteMessage(messageId);
-      this.messages = this.messages.filter((m) => m.id !== messageId);
-      this.toast("Message deleted", "success", 2000);
-    } catch (e) {
-      this.toast(`Delete failed: ${String(e)}`, "error");
-    }
+    const target = this.messages.find((m) => m.id === messageId);
+    if (!target) return;
+    if (this.pendingDeletes.has(messageId)) return;
+
+    this.lastListOp = "delete";
+    this.messages = this.messages.filter((m) => m.id !== messageId);
+
+    const timer = setTimeout(async () => {
+      this.pendingDeletes.delete(messageId);
+      try {
+        await api.deleteMessage(messageId);
+        void this.refreshSummaries();
+      } catch (e) {
+        this.toast(`Delete failed: ${String(e)}`, "error");
+        if (target.peer_id === this.activePeerId && !this.messages.some((m) => m.id === target.id)) {
+          this.lastListOp = "delete";
+          this.messages = [...this.messages, target].sort(
+            (a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id),
+          );
+        }
+      }
+    }, 5000);
+
+    this.pendingDeletes.set(messageId, { timer, msg: target });
+
+    this.toast("Message deleted", "info", 5000, {
+      label: "Undo",
+      onAction: () => {
+        const entry = this.pendingDeletes.get(messageId);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        this.pendingDeletes.delete(messageId);
+        if (entry.msg.peer_id === this.activePeerId) {
+          this.lastListOp = "delete";
+          this.messages = [...this.messages, entry.msg].sort(
+            (a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id),
+          );
+        }
+        void this.refreshSummaries();
+      },
+    });
   }
 
   async downloadAttachment(peerId: string, att: AttachmentRecord) {
@@ -587,7 +818,7 @@ class AppStore {
     try {
       this.toast(`Downloading ${att.file_name}…`, "info", 2000);
       const savedPath = await api.downloadAttachment(peerId, att);
-      await this.loadMessages();
+      await this.loadMessages("append");
       this.toast(`Saved ${att.file_name}`, "success", 2600);
       return savedPath;
     } catch (e) {
@@ -754,6 +985,11 @@ class AppStore {
         await this.refreshPeers();
         break;
       }
+      case "peer_renamed":
+        this.peers = this.peers.map((p) =>
+          p.node_id === ev.node_id ? { ...p, display_name: ev.display_name } : p,
+        );
+        break;
       case "peer_online":
         delete this.offlineBackoffByPeer[ev.node_id];
         this.onlineMap = { ...this.onlineMap, [ev.node_id]: true };
@@ -770,12 +1006,14 @@ class AppStore {
         delete this.offlineBackoffByPeer[ev.peer_id];
         this.onlineMap = { ...this.onlineMap, [ev.peer_id]: true };
         if (ev.peer_id === this.activePeerId) {
-          await this.loadMessages();
+          await this.loadMessages("append");
         } else {
-          this.unreadByPeer = {
+          const nextUnread = {
             ...this.unreadByPeer,
             [ev.peer_id]: (this.unreadByPeer[ev.peer_id] ?? 0) + 1,
           };
+          this.unreadByPeer = nextUnread;
+          saveUnread(nextUnread);
           const p = this.peers.find((x) => x.node_id === ev.peer_id);
           this.toast(`New message from ${p?.display_name ?? "paired device"}`, "info", 2600);
         }
@@ -807,7 +1045,7 @@ class AppStore {
         delete next[ev.attachment_id];
         this.transfers = next;
         if (ev.local_path && !ev.attachment_id.startsWith("update:")) {
-          await this.loadMessages();
+          await this.loadMessages("append");
           this.toast(`Transfer complete (${ev.avg_mbps.toFixed(1)} Mbps)`, "success", 2400);
         }
         break;
@@ -819,12 +1057,22 @@ class AppStore {
         this.toast("Download cancelled", "info", 1800);
         break;
       }
-      case "peer_downloaded_file":
-        // Outgoing pull completed cleanly on peer's end — no fake 0.0 Mbps toast.
+      case "transfer_saved_on_peer":
+        this.savedAttachments = { ...this.savedAttachments, [ev.attachment_id]: true };
         break;
-      case "transfer_failed":
+      case "peer_downloaded_file":
+        // Outgoing pull completed cleanly on peer's end — TransferSavedOnPeer marks permanent save.
+        break;
+      case "transfer_failed": {
+        if (ev.attachment_id) {
+          const next = { ...this.transfers };
+          delete next[ev.attachment_id];
+          this.transfers = next;
+          this.failedTransfers = { ...this.failedTransfers, [ev.attachment_id]: ev.error };
+        }
         this.toast(`Transfer failed: ${ev.error}`, "error", 4500);
         break;
+      }
       case "update_available":
         this.pendingUpdate = {
           peer_id: ev.peer_id,

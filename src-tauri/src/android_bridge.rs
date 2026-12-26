@@ -39,6 +39,10 @@ struct TransferStateRequest<'a> {
     active: bool,
     active_count: usize,
     label: Option<&'a str>,
+    bytes_done: u64,
+    total_bytes: u64,
+    speed_bps: u64,
+    attachment_id: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +219,10 @@ impl<R: Runtime> AndroidBridge<R> {
         active: bool,
         active_count: usize,
         label: Option<&str>,
+        bytes_done: u64,
+        total_bytes: u64,
+        speed_bps: u64,
+        attachment_id: Option<&str>,
     ) -> Result<(), String> {
         let _: OkResponse = self
             .0
@@ -224,6 +232,10 @@ impl<R: Runtime> AndroidBridge<R> {
                     active,
                     active_count,
                     label,
+                    bytes_done,
+                    total_bytes,
+                    speed_bps,
+                    attachment_id,
                 },
             )
             .await
@@ -320,6 +332,25 @@ impl<R: Runtime> AndroidBridge<R> {
             .0
             .run_mobile_plugin_async(
                 "openSavedUri",
+                OpenSavedUriRequest {
+                    uri_or_path,
+                    mime_type,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn share_saved_uri(
+        &self,
+        uri_or_path: &str,
+        mime_type: Option<&str>,
+    ) -> Result<(), String> {
+        let _: OkResponse = self
+            .0
+            .run_mobile_plugin_async(
+                "shareSavedUri",
                 OpenSavedUriRequest {
                     uri_or_path,
                     mime_type,

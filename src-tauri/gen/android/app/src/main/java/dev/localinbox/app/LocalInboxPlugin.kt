@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -61,6 +62,10 @@ class TransferStateArgs {
   var active: Boolean = false
   var activeCount: Int = 0
   var label: String? = null
+  var bytesDone: Long = 0L
+  var totalBytes: Long = 0L
+  var speedBps: Long = 0L
+  var attachmentId: String? = null
 }
 
 @InvokeArg
@@ -141,7 +146,24 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
     private val keyLock = Any()
     private val shareLock = Any()
     private val pendingShares = ArrayDeque<JSObject>()
-    private val stagingExecutor = Executors.newSingleThreadExecutor()
+    // Dedicated executors so large SAF exports / APK installs never block quick cache/status calls.
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val quickExecutor = Executors.newSingleThreadExecutor()
+
+    fun dispatchCancelTransfer(attachmentId: String) {
+      val wv = activeWebView?.get() ?: return
+      val safeJson = JSONObject.quote(attachmentId)
+      wv.post {
+        try {
+          wv.evaluateJavascript(
+            "window.dispatchEvent(new CustomEvent('supersend-cancel-transfer', { detail: { attachmentId: $safeJson } }));",
+            null
+          )
+        } catch (_: Throwable) {
+          // Ignore if WebView is shutting down.
+        }
+      }
+    }
 
     @Volatile
     private var activeWebView: WeakReference<WebView>? = null
@@ -215,7 +237,7 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
 
       if (uris.isNotEmpty()) {
         val mimeFallback = intent.type ?: "application/octet-stream"
-        stagingExecutor.execute {
+        ioExecutor.execute {
           for (uri in uris) {
             val staged = copyUriToStaging(appCtx, uri, mimeFallback) ?: continue
             synchronized(shareLock) {
@@ -335,13 +357,17 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
     if (activity.intent?.action == Intent.ACTION_SEND || activity.intent?.action == Intent.ACTION_SEND_MULTIPLE) {
       activity.intent = Intent(Intent.ACTION_MAIN)
     }
-    // Clear stale downloaded update APKs and >24h leftover shared_incoming / preview_cache copies.
-    stagingExecutor.execute {
+    // Clear stale downloaded update APKs, legacy filesDir/preview_cache, and >24h leftover copies.
+    quickExecutor.execute {
       try {
         val ctx = activity.applicationContext
         val updatesDir = File(ctx.cacheDir, "updates")
         if (updatesDir.exists()) {
           updatesDir.deleteRecursively()
+        }
+        val legacyPreviewDir = File(ctx.filesDir, "preview_cache")
+        if (legacyPreviewDir.exists()) {
+          legacyPreviewDir.deleteRecursively()
         }
         val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
         val stagingDir = File(ctx.filesDir, "shared_incoming")
@@ -427,10 +453,10 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun getTempCacheSize(invoke: Invoke) {
-    stagingExecutor.execute {
+    quickExecutor.execute {
       val ctx = activity.applicationContext
+      // preview_cache is reported directly by Rust's storageStats.preview_cache_bytes (same cacheDir/preview_cache path).
       val total = dirSizeBytes(File(ctx.cacheDir, "updates")) +
-        dirSizeBytes(File(ctx.cacheDir, "preview_cache")) +
         dirSizeBytes(File(ctx.filesDir, "shared_incoming"))
       invoke.resolve(JSObject().apply { put("bytes", total) })
     }
@@ -438,18 +464,13 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun clearTempCache(invoke: Invoke) {
-    stagingExecutor.execute {
+    quickExecutor.execute {
       val ctx = activity.applicationContext
       var freed = 0L
       val updatesDir = File(ctx.cacheDir, "updates")
       if (updatesDir.exists()) {
         freed += dirSizeBytes(updatesDir)
         updatesDir.deleteRecursively()
-      }
-      val previewDir = File(ctx.cacheDir, "preview_cache")
-      if (previewDir.exists()) {
-        freed += dirSizeBytes(previewDir)
-        previewDir.deleteRecursively()
       }
       val stagingDir = File(ctx.filesDir, "shared_incoming")
       if (stagingDir.exists()) {
@@ -521,7 +542,7 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
       val pi = PendingIntent.getActivity(ctx, reqCode, openIntent, pendingFlags)
       val notifId = ((args.peerId ?: title).hashCode() and 0x0fffffff) + 5000
       val notif = NotificationCompat.Builder(ctx, channelId)
-        .setSmallIcon(android.R.drawable.stat_notify_chat)
+        .setSmallIcon(R.drawable.ic_stat_supersend)
         .setContentTitle(title)
         .setContentText(body)
         .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -597,6 +618,48 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.resolve(JSObject().apply { put("ok", true) })
     } catch (t: Throwable) {
       invoke.reject("Could not open file: ${t.message ?: t.javaClass.simpleName}")
+    }
+  }
+
+  @Command
+  fun shareSavedUri(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(OpenSavedUriArgs::class.java)
+      val raw = args.uriOrPath?.trim().orEmpty()
+      if (raw.isEmpty()) {
+        invoke.reject("No file path or URI provided")
+        return
+      }
+      val ctx = activity.applicationContext
+      val uri: Uri = if (raw.startsWith("content://")) {
+        Uri.parse(raw)
+      } else {
+        val file = File(raw)
+        if (!file.exists()) {
+          invoke.reject("File no longer exists")
+          return
+        }
+        FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+      }
+      val ext = raw.substringAfterLast('.', "").lowercase()
+      val inferredMime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+      val mime = args.mimeType?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+        ?: ctx.contentResolver.getType(uri)
+        ?: inferredMime
+        ?: "*/*"
+      val shareIntent = Intent(Intent.ACTION_SEND).apply {
+        type = mime
+        putExtra(Intent.EXTRA_STREAM, uri)
+        clipData = ClipData.newRawUri("", uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+      val chooser = Intent.createChooser(shareIntent, "Share file").apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+      activity.startActivity(chooser)
+      invoke.resolve(JSObject().apply { put("ok", true) })
+    } catch (t: Throwable) {
+      invoke.reject("Could not share file: ${t.message ?: t.javaClass.simpleName}")
     }
   }
 
@@ -692,7 +755,7 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     val ctx = activity.applicationContext
-    stagingExecutor.execute {
+    ioExecutor.execute {
       try {
         val srcFile = File(tempPath)
         if (!srcFile.exists() || !srcFile.isFile) {
@@ -767,7 +830,7 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
       return
     }
     val ctx = activity.applicationContext
-    stagingExecutor.execute {
+    ioExecutor.execute {
       try {
         ctx.contentResolver.openOutputStream(uri)?.use { out ->
           out.write(payload.toByteArray(Charsets.UTF_8))
@@ -854,7 +917,7 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
       return
     }
     val appCtx = activity.applicationContext
-    stagingExecutor.execute {
+    ioExecutor.execute {
       try {
         val uri = Uri.parse(rawUri)
         val mimeFallback = appCtx.contentResolver.getType(uri) ?: "application/octet-stream"
@@ -890,7 +953,15 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
       val args = invoke.parseArgs(TransferStateArgs::class.java)
       val appCtx = activity.applicationContext
       if (args.active && args.activeCount > 0) {
-        TransferForegroundService.startOrUpdate(appCtx, args.activeCount, args.label)
+        TransferForegroundService.startOrUpdate(
+          appCtx,
+          args.activeCount,
+          args.label,
+          args.bytesDone,
+          args.totalBytes,
+          args.speedBps,
+          args.attachmentId
+        )
       } else {
         TransferForegroundService.stop(appCtx)
       }
@@ -962,7 +1033,7 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
       return
     }
 
-    stagingExecutor.execute {
+    ioExecutor.execute {
       try {
         val updatesRoot = File(ctx.cacheDir, "updates").canonicalFile
         val apkFile = File(apkPath).canonicalFile

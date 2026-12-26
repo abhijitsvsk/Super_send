@@ -230,7 +230,14 @@ fn generate_image_thumbnail(path: &Path, mime_type: &str) -> Option<Vec<u8>> {
     if meta.len() == 0 || meta.len() > MAX_THUMB_SOURCE_BYTES {
         return None;
     }
-    let img = image::open(path).ok()?;
+    use image::ImageDecoder;
+    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder.orientation().ok();
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(orient) = orientation {
+        img.apply_orientation(orient);
+    }
     let thumb = img.thumbnail(320, 320);
     let mut buf = std::io::Cursor::new(Vec::new());
     let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 70);
@@ -1100,7 +1107,52 @@ impl InboxService {
             .display_name
             .write()
             .unwrap_or_else(|e| e.into_inner()) = limited.clone();
+        // Best-effort Hello push so online paired peers immediately refresh our display name.
+        if let Ok(peers) = self.inner.db.list_trusted_peers().await {
+            for peer in peers {
+                let svc = self.clone();
+                tokio::spawn(async move {
+                    if let Ok(Ok(conn)) = tokio::time::timeout(
+                        Duration::from_millis(2000),
+                        svc.connect_peer_multi(&peer),
+                    )
+                    .await
+                    {
+                        let _ = svc.send_hello_on_conn(&conn).await;
+                    }
+                });
+            }
+        }
         Ok(limited)
+    }
+
+    async fn send_hello_on_conn(&self, conn: &Connection) -> Result<()> {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| InboxError::Network(e.to_string()))?;
+        let local_id = self.node_id().to_string();
+        let last_seen_seq = self
+            .inner
+            .db
+            .get_setting(&format!("last_sent_seq:{local_id}"))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        write_frame(
+            &mut send,
+            &SyncFrame::Hello {
+                device_name: self.display_name(),
+                device_kind: self.inner.config.device_kind.as_str().to_string(),
+                last_seen_seq,
+            },
+        )
+        .await?;
+        send.finish().map_err(|e| InboxError::Network(e.to_string()))?;
+        let _ = tokio::time::timeout(Duration::from_millis(1500), read_frame(&mut recv)).await;
+        Ok(())
     }
 
     /// Lightweight reachability check: succeeds when peer answers a quick sync handshake.
@@ -1391,11 +1443,23 @@ impl InboxService {
         file_path: &Path,
         caption: impl Into<String>,
     ) -> Result<MessageRecord> {
+        self.send_file_message_with_reply(peer_id, file_path, caption, None)
+            .await
+    }
+
+    /// Sends a local file message optionally quoting `reply_to_id`.
+    pub async fn send_file_message_with_reply(
+        &self,
+        peer_id: &str,
+        file_path: &Path,
+        caption: impl Into<String>,
+        reply_to_id: Option<String>,
+    ) -> Result<MessageRecord> {
         let abs_path = fs::canonicalize(file_path)?;
         let is_staged =
             (cfg!(target_os = "android") && is_shared_incoming_path(&abs_path))
                 || is_pasted_tmp_path(&abs_path);
-        self.send_file_message_inner(peer_id, &abs_path, caption, is_staged)
+        self.send_file_message_inner_with_reply(peer_id, &abs_path, caption, is_staged, reply_to_id)
             .await
     }
 
@@ -1408,6 +1472,18 @@ impl InboxService {
         abs_path: &Path,
         caption: impl Into<String>,
         staged_copy: bool,
+    ) -> Result<MessageRecord> {
+        self.send_file_message_inner_with_reply(peer_id, abs_path, caption, staged_copy, None)
+            .await
+    }
+
+    pub async fn send_file_message_inner_with_reply(
+        &self,
+        peer_id: &str,
+        abs_path: &Path,
+        caption: impl Into<String>,
+        staged_copy: bool,
+        reply_to_id: Option<String>,
     ) -> Result<MessageRecord> {
         let meta = fs::metadata(abs_path)?;
         if !meta.is_file() {
@@ -1510,7 +1586,7 @@ impl InboxService {
             seq: 0, // Assigned atomically inside SQLite transaction
             kind,
             body,
-            reply_to_id: None,
+            reply_to_id,
             extracted_urls: urls,
             created_at: now,
             delivery_state: if peer_id == "self" {
@@ -1536,8 +1612,12 @@ impl InboxService {
                 direction: "send".into(),
                 peer_id: peer_id.to_string(),
                 blake3_hash: hash_hex,
-                state: "active".into(),
-                bytes_done: size_bytes,
+                state: if peer_id == "self" {
+                    "saved".into()
+                } else {
+                    "preparing".into()
+                },
+                bytes_done: 0,
                 total_bytes: size_bytes,
                 last_error: None,
                 updated_at: now,
@@ -1631,11 +1711,17 @@ impl InboxService {
             .await
             .map_err(|e| InboxError::Network(format!("sync connect failed: {e}")))?;
 
+        // Sync display name (best-effort) so renames propagate cleanly on reconnect.
+        let _ = self.send_hello_on_conn(&conn).await;
+
         let sent = {
             let lock = self.peer_push_lock(peer_id);
             let _guard = lock.lock().await;
             self.flush_queued_on_conn(&conn, &peer).await.unwrap_or(0)
         };
+
+        // Best-effort auto-re-offer any persisted pending OTA APK for this peer.
+        let _ = self.retry_pending_ota_offer_on_conn(&conn, &peer).await;
 
         let (mut send, mut recv) = conn
             .open_bi()
@@ -1887,6 +1973,7 @@ impl InboxService {
             .clone();
         download_attachment_inner(
             &dl_dir,
+            Some(&self.inner.config.preview_cache_dir()),
             saf_hook.as_ref(),
             &self.inner.db,
             &self.inner.store,
@@ -1922,6 +2009,7 @@ impl InboxService {
         }
         download_attachment_inner(
             &cache_dir,
+            None,
             None,
             &self.inner.db,
             &self.inner.store,
@@ -2015,6 +2103,21 @@ impl InboxService {
         self.inner.gc_dirty.store(true, Ordering::SeqCst);
         self.inner.blob_access.authorize_peer(remote_id, hash);
 
+        let offer = SyncFrame::UpdateOffer {
+            version_name: version_name.to_string(),
+            version_code,
+            size_bytes,
+            blake3_hash: hash_hex.clone(),
+            abi: abi.to_string(),
+            file_name,
+        };
+        if let Ok(offer_json) = serde_json::to_string(&offer) {
+            let _ = self
+                .inner
+                .db
+                .set_setting(&format!("pending_ota_offer:{peer_id}"), &offer_json)
+                .await;
+        }
         let conn = self
             .connect_peer_multi(&peer)
             .await
@@ -2024,26 +2127,28 @@ impl InboxService {
             .await
             .map_err(|e| InboxError::Network(e.to_string()))?;
 
-        write_frame(
-            &mut send,
-            &SyncFrame::UpdateOffer {
-                version_name: version_name.to_string(),
-                version_code,
-                size_bytes,
-                blake3_hash: hash_hex.clone(),
-                abi: abi.to_string(),
-                file_name,
-            },
-        )
-        .await?;
+        write_frame(&mut send, &offer).await?;
         send.finish().map_err(|e| InboxError::Network(e.to_string()))?;
 
         match read_frame(&mut recv).await? {
-            Some(SyncFrame::UpdateAck { accepted: true, .. }) => Ok(hash_hex),
+            Some(SyncFrame::UpdateAck { accepted: true, .. }) => {
+                let _ = self
+                    .inner
+                    .db
+                    .delete_setting(&format!("pending_ota_offer:{peer_id}"))
+                    .await;
+                Ok(hash_hex)
+            }
             Some(SyncFrame::UpdateAck {
                 accepted: false,
                 reason,
             }) => {
+                // Explicit rejection from the peer should stop auto-re-offering on reconnect.
+                let _ = self
+                    .inner
+                    .db
+                    .delete_setting(&format!("pending_ota_offer:{peer_id}"))
+                    .await;
                 let msg = reason.unwrap_or_else(|| "peer rejected update offer".into());
                 if msg.to_lowercase().contains("untrusted") {
                     let _ = self.inner.events.send(InboxEvent::PeerNeedsRepair {
@@ -2071,6 +2176,33 @@ impl InboxService {
         }
     }
 
+    /// Re-offers a persisted pending OTA update when the target peer reconnects,
+    /// clearing the pending entry once the peer replies `UpdateAck { accepted: true }`.
+    async fn retry_pending_ota_offer_on_conn(&self, conn: &Connection, peer: &PeerRecord) -> Result<()> {
+        let key = format!("pending_ota_offer:{}", peer.node_id);
+        let Some(raw) = self.inner.db.get_setting(&key).await? else {
+            return Ok(());
+        };
+        let Ok(frame @ SyncFrame::UpdateOffer { .. }) = serde_json::from_str::<SyncFrame>(&raw) else {
+            let _ = self.inner.db.delete_setting(&key).await;
+            return Ok(());
+        };
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| InboxError::Network(e.to_string()))?;
+        write_frame(&mut send, &frame).await?;
+        send.finish().map_err(|e| InboxError::Network(e.to_string()))?;
+        if let Ok(Some(SyncFrame::UpdateAck { .. })) =
+            tokio::time::timeout(Duration::from_secs(3), read_frame(&mut recv))
+                .await
+                .unwrap_or(Ok(None))
+        {
+            let _ = self.inner.db.delete_setting(&key).await;
+        }
+        Ok(())
+    }
+
     /// Downloads a BLAKE3-verified update APK straight into `updates_dir/supersend-update.apk`.
     /// Kept independent of the `transfers` table FK constraint (`attachments(id)`).
     pub async fn download_update_apk(
@@ -2078,6 +2210,18 @@ impl InboxService {
         peer_id: &str,
         blake3_hash: &str,
         updates_dir: &Path,
+    ) -> Result<PathBuf> {
+        self.download_update_apk_with_size(peer_id, blake3_hash, updates_dir, None)
+            .await
+    }
+
+    /// Downloads a BLAKE3-verified update APK with an optional free-space preflight check.
+    pub async fn download_update_apk_with_size(
+        &self,
+        peer_id: &str,
+        blake3_hash: &str,
+        updates_dir: &Path,
+        expected_size_bytes: Option<u64>,
     ) -> Result<PathBuf> {
         let peer = self
             .inner
@@ -2094,6 +2238,9 @@ impl InboxService {
             .map_err(|e| InboxError::Transfer(format!("invalid BLAKE3 hash: {e}")))?;
 
         fs::create_dir_all(updates_dir)?;
+        if let Some(expected) = expected_size_bytes {
+            check_free_space(updates_dir, expected)?;
+        }
         let dest = updates_dir.join("supersend-update.apk");
         if dest.exists() {
             let _ = fs::remove_file(&dest);
@@ -2260,37 +2407,7 @@ impl InboxService {
             ));
         }
 
-        // Try each candidate sequentially so a wrong cert (e.g. another node on :42424)
-        // never aborts a valid fallback address. Per-candidate 1000 ms keeps all 5 under
-        // is_peer_online's 5500 ms and diagnose_peer's 7000 ms outer timeouts.
-        let mut last_err: Option<String> = None;
-        let mut connected: Option<Connection> = None;
-        for candidate in candidates {
-            let endpoint_addr = EndpointAddr::from_parts(id, [TransportAddr::Ip(candidate)]);
-            match tokio::time::timeout(
-                Duration::from_millis(1000),
-                self.inner.endpoint.connect(endpoint_addr, SYNC_ALPN),
-            )
-            .await
-            {
-                Ok(Ok(conn)) => {
-                    connected = Some(conn);
-                    break;
-                }
-                Ok(Err(e)) => {
-                    tracing::debug!(peer = %peer.node_id, %candidate, %e, "connect candidate failed");
-                    last_err = Some(e.to_string());
-                }
-                Err(_) => {
-                    tracing::debug!(peer = %peer.node_id, %candidate, "connect candidate timed out");
-                    last_err = Some(format!("timed out connecting to {candidate}"));
-                }
-            }
-        }
-
-        let conn = connected.ok_or_else(|| {
-            InboxError::Network(last_err.unwrap_or_else(|| "all local candidates failed".into()))
-        })?;
+        let conn = race_connect_addrs(&self.inner.endpoint, id, &peer.node_id, candidates).await?;
 
         if let Some(sa) = conn.paths().iter().find_map(|p| match p.remote_addr() {
             TransportAddr::Ip(sa) => Some(*sa),
@@ -2644,6 +2761,7 @@ impl ProtocolHandler for SyncProtocolHandler {
                             .read()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
+                        let preview_cache_dir = self.config.preview_cache_dir();
                         let saf_hook = self
                             .saf_export_hook
                             .read()
@@ -2656,6 +2774,7 @@ impl ProtocolHandler for SyncProtocolHandler {
                         tokio::spawn(async move {
                             if let Err(err) = download_attachment_inner(
                                 &dl_dir,
+                                Some(&preview_cache_dir),
                                 saf_hook.as_ref(),
                                 &db,
                                 &store,
@@ -2848,6 +2967,68 @@ impl ProtocolHandler for SyncProtocolHandler {
                 send.finish().map_err(AcceptError::from_err)?;
                 let _ = send.stopped().await;
             }
+            SyncFrame::Hello {
+                device_name,
+                device_kind: _,
+                last_seen_seq: _,
+            } => {
+                if !self
+                    .db
+                    .is_peer_trusted(&peer_str)
+                    .await
+                    .map_err(AcceptError::from_err)?
+                {
+                    let _ = send.finish();
+                    return Ok(());
+                }
+                let cleaned: String = device_name
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect();
+                if !cleaned.is_empty() {
+                    if let Ok(Some(existing)) = self.db.get_peer(&peer_str).await {
+                        if existing.display_name != cleaned {
+                            let _ = self.db.rename_peer(&peer_str, &cleaned).await;
+                            let _ = self.events.send(InboxEvent::PeerRenamed {
+                                node_id: peer_str.clone(),
+                                display_name: cleaned,
+                            });
+                        }
+                    }
+                }
+                let _ = self.db.update_peer_seen(&peer_str, &[]).await;
+                let _ = send.finish();
+                let _ = send.stopped().await;
+            }
+            SyncFrame::TransferSaved {
+                attachment_id,
+                blake3_hash,
+            } => {
+                if !self
+                    .db
+                    .is_peer_trusted(&peer_str)
+                    .await
+                    .map_err(AcceptError::from_err)?
+                {
+                    let _ = send.finish();
+                    return Ok(());
+                }
+                if let Ok(Some(_size)) = self
+                    .db
+                    .mark_transfer_saved_for_peer(&peer_str, &attachment_id, &blake3_hash)
+                    .await
+                {
+                    let _ = self.events.send(InboxEvent::TransferSavedOnPeer {
+                        peer_id: peer_str.clone(),
+                        attachment_id,
+                        blake3_hash,
+                    });
+                }
+                let _ = send.finish();
+                let _ = send.stopped().await;
+            }
             _ => {
                 let _ = self.store.blobs();
                 let _ = send.finish();
@@ -2875,6 +3056,7 @@ struct ActiveTransferGuard {
     events: broadcast::Sender<InboxEvent>,
     active_count: Arc<AtomicUsize>,
     transfer_id: String,
+    attachment_id: String,
     finished: bool,
     decremented: bool,
 }
@@ -2892,7 +3074,7 @@ impl ActiveTransferGuard {
         active_count.fetch_add(1, Ordering::SeqCst);
         let _ = events.send(InboxEvent::TransferProgress {
             transfer_id: transfer_id.clone(),
-            attachment_id,
+            attachment_id: attachment_id.clone(),
             direction: direction.to_string(),
             phase: phase.to_string(),
             bytes_done: 0,
@@ -2903,6 +3085,7 @@ impl ActiveTransferGuard {
             events,
             active_count,
             transfer_id,
+            attachment_id,
             finished: false,
             decremented: false,
         }
@@ -2920,6 +3103,7 @@ impl ActiveTransferGuard {
             self.active_count.fetch_sub(1, Ordering::SeqCst);
             let _ = self.events.send(InboxEvent::TransferFailed {
                 transfer_id: self.transfer_id.clone(),
+                attachment_id: self.attachment_id.clone(),
                 error,
             });
             self.decremented = true;
@@ -2935,6 +3119,7 @@ impl Drop for ActiveTransferGuard {
         if !self.finished {
             let _ = self.events.send(InboxEvent::TransferFailed {
                 transfer_id: self.transfer_id.clone(),
+                attachment_id: self.attachment_id.clone(),
                 error: "transfer cancelled".into(),
             });
         }
@@ -2959,11 +3144,18 @@ impl ProtocolHandler for AuthorizedBlobsHandler {
                     return Ok(());
                 }
             };
+            let (provider_events, mut provider_rx) = iroh_blobs::provider::events::EventSender::channel(
+                64,
+                iroh_blobs::provider::events::EventMask {
+                    get: iroh_blobs::provider::events::RequestMode::NotifyLog,
+                    ..iroh_blobs::provider::events::EventMask::DEFAULT
+                },
+            );
             let mut pair = iroh_blobs::provider::StreamPair::new(
                 conn_id,
                 recv,
                 send,
-                iroh_blobs::provider::events::EventSender::DEFAULT,
+                provider_events,
             );
             let req = match pair.read_request().await {
                 Ok(r) => r,
@@ -2984,12 +3176,17 @@ impl ProtocolHandler for AuthorizedBlobsHandler {
                         self.blob_access.revoke_peer(&remote_id);
                         false
                     };
-                    if peer_trusted && !authorized {
-                        if self
-                            .db
-                            .is_attachment_authorized_for_peer(&peer_str, &hash_str)
+                    let att_meta = if peer_trusted {
+                        self.db
+                            .find_attachment_for_peer_hash(&peer_str, &hash_str)
                             .await
-                            .unwrap_or(false)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    if peer_trusted && !authorized {
+                        if att_meta.is_some()
                             || self
                                 .db
                                 .is_update_blob_authorized_for_peer(&peer_str, &hash_str)
@@ -3007,28 +3204,160 @@ impl ProtocolHandler for AuthorizedBlobsHandler {
                             "blob hash not authorized for peer",
                         )));
                     }
-                    tracing::info!(%remote_id, hash = %get_req.hash, "serving authorized blob get");
+                    let is_outgoing_att = att_meta.as_ref().map(|(_, _, out)| *out).unwrap_or(false);
+                    let (att_id, mut known_size) = att_meta
+                        .map(|(id, sz, _)| (id, sz))
+                        .unwrap_or_else(|| (hash_str.clone(), 0));
+                    tracing::info!(%remote_id, hash = %get_req.hash, att_id = %att_id, "serving authorized blob get");
                     let transfer_id = Ulid::new().to_string();
+                    let started = Instant::now();
+                    if is_outgoing_att {
+                        let _ = self
+                            .db
+                            .upsert_outgoing_transfer_progress(
+                                &att_id,
+                                &peer_str,
+                                &hash_str,
+                                "active",
+                                0,
+                                known_size,
+                                None,
+                            )
+                            .await;
+                    }
                     let guard = ActiveTransferGuard::new(
                         self.events.clone(),
                         self.active_transfer_count.clone(),
                         transfer_id.clone(),
-                        hash_str.clone(),
+                        att_id.clone(),
                         "send",
                         "sending",
-                        0,
+                        known_size,
                     );
+
+                    // Drain iroh-blobs provider events off the hot send path and emit throttled UI progress ticks.
+                    let ev_tx = self.events.clone();
+                    let prog_att_id = att_id.clone();
+                    let prog_tid = transfer_id.clone();
+                    let progress_task = tokio::spawn(async move {
+                        let mut sampler = ProgressSampler::new();
+                        let mut total = known_size;
+                        let mut last_bytes = 0u64;
+                        let mut aborted = false;
+                        while let Some(msg) = provider_rx.recv().await {
+                            if let iroh_blobs::provider::events::ProviderMessage::GetRequestReceivedNotify(req_msg) = msg {
+                                let mut rx = req_msg.rx;
+                                while let Ok(Some(update)) = rx.recv().await {
+                                    match update {
+                                        iroh_blobs::provider::events::RequestUpdate::Started(st) => {
+                                            if st.size > 0 {
+                                                total = st.size;
+                                            }
+                                        }
+                                        iroh_blobs::provider::events::RequestUpdate::Progress(p) => {
+                                            last_bytes = p.end_offset;
+                                            if let Some(speed_bps) = sampler.sample(last_bytes, false) {
+                                                let _ = ev_tx.send(InboxEvent::TransferProgress {
+                                                    transfer_id: prog_tid.clone(),
+                                                    attachment_id: prog_att_id.clone(),
+                                                    direction: "send".into(),
+                                                    phase: "sending".into(),
+                                                    bytes_done: last_bytes,
+                                                    total_bytes: total,
+                                                    speed_bps,
+                                                });
+                                            }
+                                        }
+                                        iroh_blobs::provider::events::RequestUpdate::Completed(_) => {
+                                            if last_bytes > total {
+                                                total = last_bytes;
+                                            }
+                                        }
+                                        iroh_blobs::provider::events::RequestUpdate::Aborted(_) => {
+                                            aborted = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        (last_bytes, total, aborted)
+                    });
+
                     if let Err(e) =
                         iroh_blobs::provider::handle_get(pair, (*self.store).clone(), get_req).await
                     {
                         let msg = format!("{e:#}");
                         tracing::error!(%remote_id, err = %msg, "handle_get failed");
+                        progress_task.abort();
+                        if is_outgoing_att {
+                            let _ = self
+                                .db
+                                .upsert_outgoing_transfer_progress(
+                                    &att_id,
+                                    &peer_str,
+                                    &hash_str,
+                                    "failed",
+                                    0,
+                                    known_size,
+                                    Some(&msg),
+                                )
+                                .await;
+                        }
                         guard.fail(msg);
                         return Err(AcceptError::from_err(e));
                     }
+                    let (sent_bytes, observed_total, aborted) =
+                        progress_task.await.unwrap_or((known_size, known_size, false));
+                    if aborted {
+                        if is_outgoing_att {
+                            let _ = self
+                                .db
+                                .upsert_outgoing_transfer_progress(
+                                    &att_id,
+                                    &peer_str,
+                                    &hash_str,
+                                    "failed",
+                                    sent_bytes,
+                                    observed_total.max(known_size),
+                                    Some("peer aborted download"),
+                                )
+                                .await;
+                        }
+                        guard.fail("peer aborted download".into());
+                        return Ok(());
+                    }
+                    if observed_total > known_size {
+                        known_size = observed_total;
+                    }
+                    let final_bytes = sent_bytes.max(known_size);
+                    if is_outgoing_att {
+                        let _ = self
+                            .db
+                            .upsert_outgoing_transfer_progress(
+                                &att_id,
+                                &peer_str,
+                                &hash_str,
+                                "completed",
+                                final_bytes,
+                                final_bytes,
+                                None,
+                            )
+                            .await;
+                    }
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let avg_mbps = (final_bytes as f64 * 8.0)
+                        / ((elapsed_ms as f64 / 1000.0).max(0.000_001) * 1_000_000.0);
                     guard.complete();
+                    let _ = self.events.send(InboxEvent::TransferCompleted {
+                        transfer_id,
+                        attachment_id: att_id,
+                        local_path: String::new(), // empty so UI clears upload progress bar without "saved" toast
+                        bytes_total: final_bytes,
+                        elapsed_ms,
+                        avg_mbps,
+                    });
                     let _ = self.events.send(InboxEvent::PeerDownloadedFile {
-                        peer_id: remote_id.to_string(),
+                        peer_id: peer_str,
                         blake3_hash: hash_str,
                     });
                     tracing::info!(%remote_id, "handle_get finished cleanly");
@@ -3045,8 +3374,74 @@ impl ProtocolHandler for AuthorizedBlobsHandler {
     }
 }
 
+async fn race_connect_addrs(
+    endpoint: &Endpoint,
+    id: EndpointId,
+    peer_id_log: &str,
+    candidates: Vec<SocketAddr>,
+) -> Result<Connection> {
+    if candidates.is_empty() {
+        return Err(InboxError::Network(
+            "no local/hotspot address known yet for this device".into(),
+        ));
+    }
+    // Race candidates in parallel with a 150 ms Happy Eyeballs stagger so a dead cached IP
+    // never stalls reconnect for >1 s, while aborting losers immediately and keeping strict
+    // local-only + trust guards.
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, candidate) in candidates.into_iter().enumerate() {
+        let endpoint = endpoint.clone();
+        let peer_id_log = peer_id_log.to_string();
+        set.spawn(async move {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis((idx as u64) * 150)).await;
+            }
+            let endpoint_addr = EndpointAddr::from_parts(id, [TransportAddr::Ip(candidate)]);
+            match tokio::time::timeout(
+                Duration::from_millis(1500),
+                endpoint.connect(endpoint_addr, SYNC_ALPN),
+            )
+            .await
+            {
+                Ok(Ok(conn)) => Ok(conn),
+                Ok(Err(e)) => {
+                    tracing::debug!(peer = %peer_id_log, %candidate, %e, "connect candidate failed");
+                    Err(e.to_string())
+                }
+                Err(_) => {
+                    tracing::debug!(peer = %peer_id_log, %candidate, "connect candidate timed out");
+                    Err(format!("timed out connecting to {candidate}"))
+                }
+            }
+        });
+    }
+
+    let mut last_err: Option<String> = None;
+    let mut connected: Option<Connection> = None;
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(conn)) => {
+                connected = Some(conn);
+                set.abort_all();
+                break;
+            }
+            Ok(Err(e)) => {
+                last_err = Some(e);
+            }
+            Err(join_err) => {
+                last_err = Some(join_err.to_string());
+            }
+        }
+    }
+
+    connected.ok_or_else(|| {
+        InboxError::Network(last_err.unwrap_or_else(|| "all local candidates failed".into()))
+    })
+}
+
 async fn download_attachment_inner(
     download_dir: &Path,
+    preview_cache_dir: Option<&Path>,
     saf_export_hook: Option<&SafExportHook>,
     db: &Database,
     store: &FsStore,
@@ -3361,6 +3756,53 @@ async fn download_attachment_inner(
     db.update_attachment_local_path(&att.id, &path_str).await?;
     db.update_transfer_progress(&transfer_id, "completed", att.size_bytes, None)
         .await?;
+
+    // Remove any duplicate preview copy now that the permanent file is safely stored.
+    if let Some(cache_dir) = preview_cache_dir {
+        if let Ok(safe_name) = sanitize_file_name(&att.file_name) {
+            let prefix: String = att.blake3_hash.chars().take(12).collect();
+            let cached = cache_dir.join(format!("{prefix}_{safe_name}"));
+            if cached.is_file() {
+                let _ = fs::remove_file(&cached);
+            }
+        }
+    }
+
+    // Send true "Saved" receipt strictly after permanent save (never for temporary preview or OTA APK).
+    if !is_preview {
+        let ep = endpoint.clone();
+        let receipt_att_id = att.id.clone();
+        let receipt_hash = att.blake3_hash.clone();
+        let receipt_peer = peer.clone();
+        tokio::spawn(async move {
+            let Ok(target_id) = EndpointId::from_str(&receipt_peer.node_id) else {
+                return;
+            };
+            let addrs: Vec<SocketAddr> = receipt_peer
+                .last_addrs
+                .iter()
+                .copied()
+                .filter(|sa| is_local_ip(&sa.ip()))
+                .take(5)
+                .collect();
+            if let Ok(conn) =
+                race_connect_addrs(&ep, target_id, &receipt_peer.node_id, addrs).await
+            {
+                if let Ok((mut send, _recv)) = conn.open_bi().await {
+                    let _ = write_frame(
+                        &mut send,
+                        &SyncFrame::TransferSaved {
+                            attachment_id: receipt_att_id,
+                            blake3_hash: receipt_hash,
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = send.stopped().await;
+                }
+            }
+        });
+    }
 
     active_guard.complete();
     let _ = events.send(InboxEvent::TransferCompleted {
@@ -4336,5 +4778,425 @@ mod tests {
         assert!(fresh.exists(), "fresh pasted_tmp file must be kept");
 
         svc.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transfer_saved_receipt_only_on_permanent_save_and_upload_progress_fires() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sender = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "ts-sender", false),
+            &tmp.path().join("ts-sender.key"),
+        )
+        .await
+        .unwrap();
+        let receiver = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "ts-recv", false),
+            &tmp.path().join("ts-recv.key"),
+        )
+        .await
+        .unwrap();
+
+        let (_, ticket) = receiver.create_pairing_ticket().unwrap();
+        let (peer_r, _) = sender.pair_with_ticket(&ticket).await.unwrap();
+        let sender_id = sender.node_id().to_string();
+
+        let payload = vec![0x77u8; 512 * 1024];
+        let file_path = tmp.path().join("receipt-test.bin");
+        fs::write(&file_path, &payload).unwrap();
+
+        let mut rx_sender = sender.subscribe();
+        let msg = sender
+            .send_file_message_with_reply(&peer_r.node_id, &file_path, "with receipt", Some("orig-1".into()))
+            .await
+            .unwrap();
+        assert_eq!(msg.reply_to_id.as_deref(), Some("orig-1"));
+        let att = msg.attachments[0].clone();
+
+        // Wait for receiver to receive metadata.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let msgs = receiver.db().list_messages(&sender_id, None, 10).await.unwrap();
+            if msgs.iter().any(|m| m.id == msg.id) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "receiver did not get message metadata");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        // 1. Preview MUST NOT emit TransferSavedOnPeer or mark transfer "saved".
+        let preview_path = receiver.preview_attachment(&sender_id, &att).await.unwrap();
+        assert!(preview_path.exists());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            receiver
+                .db()
+                .list_saved_attachment_ids(&peer_r.node_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            sender
+                .db()
+                .list_saved_attachment_ids(&peer_r.node_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "preview MUST NOT mark sender transfer as saved"
+        );
+
+        // Drain events and assert preview emitted real upload TransferProgress (att.id + size_bytes)
+        // and NEVER emitted TransferSavedOnPeer.
+        let mut saw_upload_progress = false;
+        while let Ok(ev) = rx_sender.try_recv() {
+            match ev {
+                InboxEvent::TransferProgress {
+                    attachment_id,
+                    direction,
+                    total_bytes,
+                    ..
+                } if attachment_id == att.id && direction == "send" => {
+                    assert_eq!(total_bytes, payload.len() as u64);
+                    saw_upload_progress = true;
+                }
+                InboxEvent::TransferSavedOnPeer { .. } => {
+                    panic!("preview MUST NOT trigger TransferSavedOnPeer");
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_upload_progress,
+            "sender must emit TransferProgress with real attachment_id and size when bytes transfer"
+        );
+
+        // 2. Spoofed TransferSaved for wrong attachment_id/hash MUST NOT mark saved.
+        assert!(
+            sender
+                .db()
+                .mark_transfer_saved_for_peer(&peer_r.node_id, "wrong-id", &att.blake3_hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            sender
+                .db()
+                .mark_transfer_saved_for_peer(&sender_id, &att.id, &att.blake3_hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Permanent download MUST emit TransferSavedOnPeer and remove the duplicate preview copy.
+        let saved_path = receiver.download_attachment(&sender_id, &att).await.unwrap();
+        assert!(saved_path.exists());
+        assert!(!preview_path.exists(), "preview copy should be removed after permanent save");
+
+        let mut saw_saved_receipt = false;
+        let receipt_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < receipt_deadline && !saw_saved_receipt {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), rx_sender.recv()).await {
+                if let InboxEvent::TransferSavedOnPeer {
+                    peer_id,
+                    attachment_id,
+                    blake3_hash,
+                } = ev
+                {
+                    if peer_id == peer_r.node_id
+                        && attachment_id == att.id
+                        && blake3_hash == att.blake3_hash
+                    {
+                        saw_saved_receipt = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_saved_receipt, "sender must emit TransferSavedOnPeer after permanent save");
+        assert!(
+            sender
+                .db()
+                .list_saved_attachment_ids(&peer_r.node_id)
+                .await
+                .unwrap()
+                .contains(&att.id),
+            "outgoing transfer must be persisted as 'saved'"
+        );
+
+        // 4. OTA APK download MUST NOT trigger TransferSavedOnPeer and MUST enforce free-space preflight.
+        let apk_path = tmp.path().join("ota.apk");
+        fs::write(&apk_path, vec![0x33u8; 32 * 1024]).unwrap();
+        let apk_hash = sender
+            .offer_android_update(&peer_r.node_id, &apk_path, "1.0.2", 1020, "arm64-v8a")
+            .await
+            .unwrap();
+        let updates_dir = tmp.path().join("ota_updates");
+        let space_err = receiver
+            .download_update_apk_with_size(&sender_id, &apk_hash, &updates_dir, Some(u64::MAX / 2))
+            .await
+            .unwrap_err();
+        assert!(matches!(space_err, InboxError::InsufficientSpace { .. }));
+        let dl_apk = receiver
+            .download_update_apk_with_size(&sender_id, &apk_hash, &updates_dir, Some(32 * 1024))
+            .await
+            .unwrap();
+        assert!(dl_apk.exists());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok(ev) = rx_sender.try_recv() {
+            assert!(
+                !matches!(ev, InboxEvent::TransferSavedOnPeer { .. }),
+                "OTA APK download MUST NOT trigger TransferSavedOnPeer"
+            );
+        }
+
+        sender.shutdown().await.unwrap();
+        receiver.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hello_rename_sync_and_pending_ota_reoffer_on_reconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "hl-a", false),
+            &tmp.path().join("hl-a.key"),
+        )
+        .await
+        .unwrap();
+        let b_cfg = test_cfg(tmp.path(), "hl-b", false);
+        let b_key = tmp.path().join("hl-b.key");
+        let b1 = InboxService::start_with_file_key(b_cfg.clone(), &b_key)
+            .await
+            .unwrap();
+
+        let (_, ticket) = b1.create_pairing_ticket().unwrap();
+        let (peer_b, _) = a.pair_with_ticket(&ticket).await.unwrap();
+        let a_id = a.node_id().to_string();
+
+        // 1. Rename A while B is online -> B must update A's display_name via SyncFrame::Hello.
+        let mut rx_b = b1.subscribe();
+        a.set_display_name("Workstation Pro").await.unwrap();
+        let renamed_ev = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(InboxEvent::PeerRenamed { node_id, display_name }) = rx_b.recv().await {
+                    if node_id == a_id {
+                        return display_name;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("B did not receive PeerRenamed from Hello");
+        assert_eq!(renamed_ev, "Workstation Pro");
+        assert_eq!(
+            b1.db().get_peer(&a_id).await.unwrap().unwrap().display_name,
+            "Workstation Pro"
+        );
+
+        // 2. Offer OTA APK while B is offline -> offer must persist and auto-re-offer on reconnect.
+        b1.shutdown().await.unwrap();
+        let apk_path = tmp.path().join("pending.apk");
+        fs::write(&apk_path, vec![0x55u8; 24 * 1024]).unwrap();
+        assert!(a
+            .offer_android_update(&peer_b.node_id, &apk_path, "1.0.9", 1099, "arm64-v8a")
+            .await
+            .is_err());
+        assert!(a
+            .db()
+            .get_setting(&format!("pending_ota_offer:{}", peer_b.node_id))
+            .await
+            .unwrap()
+            .is_some());
+
+        let b2 = InboxService::start_with_file_key(b_cfg, &b_key)
+            .await
+            .unwrap();
+        let mut rx_b2 = b2.subscribe();
+        a.db().update_peer_seen(&peer_b.node_id, &b2.local_addrs()).await.unwrap();
+        let _ = a.sync_with_peer(&peer_b.node_id).await.unwrap();
+        let got_ota = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(InboxEvent::UpdateAvailable { version_code, .. }) = rx_b2.recv().await {
+                    return version_code;
+                }
+            }
+        })
+        .await
+        .expect("B2 did not receive persisted pending OTA offer on reconnect");
+        assert_eq!(got_ota, 1099);
+        assert!(a
+            .db()
+            .get_setting(&format!("pending_ota_offer:{}", peer_b.node_id))
+            .await
+            .unwrap()
+            .is_none());
+
+        a.shutdown().await.unwrap();
+        b2.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_connects_past_dead_candidate_fast() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "he-a", false),
+            &tmp.path().join("he-a.key"),
+        )
+        .await
+        .unwrap();
+        let b = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "he-b", false),
+            &tmp.path().join("he-b.key"),
+        )
+        .await
+        .unwrap();
+        let (_, ticket) = b.create_pairing_ticket().unwrap();
+        let (peer_b, _) = a.pair_with_ticket(&ticket).await.unwrap();
+
+        // Prepend two unroutable/dead loopback ports ahead of B's real address.
+        let mut addrs = vec![
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+        ];
+        addrs.extend(b.local_addrs());
+        a.db().update_peer_seen(&peer_b.node_id, &addrs).await.unwrap();
+        let peer_rec = a.db().get_peer(&peer_b.node_id).await.unwrap().unwrap();
+
+        let t0 = Instant::now();
+        let conn = a.connect_peer_multi(&peer_rec).await.unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(950),
+            "Happy Eyeballs should race past 2 dead candidates in <950ms, took {elapsed:?}"
+        );
+        conn.close(0u32.into(), b"done");
+
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn generate_image_thumbnail_applies_exif_orientation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img = image::RgbImage::from_pixel(400, 200, image::Rgb([220, 40, 60]));
+        let mut raw_jpeg = Vec::new();
+        {
+            let mut cur = std::io::Cursor::new(&mut raw_jpeg);
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut cur, image::ImageFormat::Jpeg)
+                .unwrap();
+        }
+        assert_eq!(&raw_jpeg[0..2], &[0xFF, 0xD8], "valid JPEG SOI");
+
+        // Minimal little-endian TIFF/EXIF APP1 segment with Orientation (0x0112) = 6 (Rotate 90 CW).
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(&[0xFF, 0xE1]); // APP1 marker
+        let tiff: [u8; 26] = [
+            b'I', b'I', 0x2A, 0x00, // little-endian TIFF header
+            0x08, 0x00, 0x00, 0x00, // IFD0 offset = 8
+            0x01, 0x00, // 1 entry
+            0x12, 0x01, // Tag: Orientation (0x0112)
+            0x03, 0x00, // Type: SHORT (3)
+            0x01, 0x00, 0x00, 0x00, // Count: 1
+            0x06, 0x00, 0x00, 0x00, // Value: 6 (90° CW)
+            0x00, 0x00, 0x00, 0x00, // Next IFD offset = 0
+        ];
+        let payload_len = (2 + 6 + tiff.len()) as u16;
+        app1.extend_from_slice(&payload_len.to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+
+        let mut rotated_jpeg = Vec::with_capacity(raw_jpeg.len() + app1.len());
+        rotated_jpeg.extend_from_slice(&raw_jpeg[0..2]);
+        rotated_jpeg.extend_from_slice(&app1);
+        rotated_jpeg.extend_from_slice(&raw_jpeg[2..]);
+
+        let jpeg_path = tmp.path().join("rotated.jpg");
+        fs::write(&jpeg_path, &rotated_jpeg).unwrap();
+
+        let thumb_bytes =
+            generate_image_thumbnail(&jpeg_path, "image/jpeg").expect("thumbnail generated");
+        let thumb_img = image::load_from_memory(&thumb_bytes).expect("decode thumb jpeg");
+        assert_eq!(
+            (thumb_img.width(), thumb_img.height()),
+            (160, 320),
+            "EXIF Orientation=6 must rotate 400x200 image into 160x320 portrait thumbnail"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_transfer_state_survives_subsequent_progress_updates_and_rejected_ota_clears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "sv-a", false),
+            &tmp.path().join("sv-a.key"),
+        )
+        .await
+        .unwrap();
+        let b = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "sv-b", false),
+            &tmp.path().join("sv-b.key"),
+        )
+        .await
+        .unwrap();
+        let (_, ticket) = b.create_pairing_ticket().unwrap();
+        let (peer_b, _) = a.pair_with_ticket(&ticket).await.unwrap();
+
+        let file_path = tmp.path().join("keep-saved.bin");
+        fs::write(&file_path, vec![0x42u8; 8 * 1024]).unwrap();
+        let msg = a
+            .send_file_message(&peer_b.node_id, &file_path, "test")
+            .await
+            .unwrap();
+        let att = &msg.attachments[0];
+
+        assert!(a
+            .db()
+            .mark_transfer_saved_for_peer(&peer_b.node_id, &att.id, &att.blake3_hash)
+            .await
+            .unwrap()
+            .is_some());
+
+        // Subsequent re-open/re-download progress ticks MUST NOT downgrade 'saved'.
+        for st in ["active", "completed", "failed"] {
+            a.db()
+                .upsert_outgoing_transfer_progress(
+                    &att.id,
+                    &peer_b.node_id,
+                    &att.blake3_hash,
+                    st,
+                    1024,
+                    att.size_bytes,
+                    Some("transient"),
+                )
+                .await
+                .unwrap();
+            assert!(
+                a.db()
+                    .list_saved_attachment_ids(&peer_b.node_id)
+                    .await
+                    .unwrap()
+                    .contains(&att.id),
+                "state={st} must not wipe 'saved' receipt"
+            );
+        }
+
+        // Also verify find_attachment_for_peer_hash returns (att.id, size, is_outgoing=true)
+        // for trusted peer and None for untrusted/unknown peer.
+        let found = a
+            .db()
+            .find_attachment_for_peer_hash(&peer_b.node_id, &att.blake3_hash)
+            .await
+            .unwrap();
+        assert_eq!(found, Some((att.id.clone(), att.size_bytes, true)));
+        assert_eq!(
+            a.db()
+                .find_attachment_for_peer_hash("unknown-peer", &att.blake3_hash)
+                .await
+                .unwrap(),
+            None
+        );
+
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
     }
 }

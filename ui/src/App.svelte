@@ -43,13 +43,15 @@
       void getCurrentWebview()
         .onDragDropEvent((event) => {
           if (event.payload.type === "over" || event.payload.type === "enter") {
-            dragging = true;
+            if (store.ready && store.activePeer) {
+              dragging = true;
+            }
           } else if (event.payload.type === "leave") {
             dragging = false;
           } else if (event.payload.type === "drop") {
             dragging = false;
             const paths = event.payload.paths;
-            if (paths && paths.length > 0 && store.ready) {
+            if (paths && paths.length > 0 && store.ready && store.activePeer) {
               store.stageFiles(paths);
             }
           }

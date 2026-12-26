@@ -13,8 +13,11 @@ import type {
   DeviceInfo,
   ExportChatResult,
   FilterTab,
+  ImportChatResult,
   InboxEvent,
   MessageRecord,
+  MessageSnippet,
+  OtaSidecarMetadata,
   PairResult,
   PeerChatSummary,
   PeerDiagnostics,
@@ -40,15 +43,38 @@ const tauriApi = {
   respondPairingApproval: (requestId: string, approved: boolean) =>
     invoke<boolean>("respond_pairing_approval", { requestId, approved }),
   listPeers: () => invoke<PeerRecord[]>("list_peers"),
-  listMessagesTab: (peerId: string, tab: FilterTab, limit = 200) =>
-    invoke<MessageRecord[]>("list_messages_tab", { peerId, tab, limit }),
+  listMessagesTab: (
+    peerId: string,
+    tab: FilterTab,
+    limit = 200,
+    beforeCreatedAt?: number | null,
+    beforeId?: string | null,
+  ) =>
+    invoke<MessageRecord[]>("list_messages_tab", {
+      peerId,
+      tab,
+      limit,
+      beforeCreatedAt: beforeCreatedAt ?? null,
+      beforeId: beforeId ?? null,
+    }),
+  getMessageSnippet: (messageId: string) =>
+    invoke<MessageSnippet | null>("get_message_snippet", { messageId }),
+  listSavedAttachments: (peerId: string) =>
+    invoke<string[]>("list_saved_attachments", { peerId }),
+  checkMissingAttachments: (peerId: string) =>
+    invoke<string[]>("check_missing_attachments", { peerId }),
   searchMessagesTab: (peerId: string, query: string, tab: FilterTab, limit = 200) =>
     invoke<MessageRecord[]>("search_messages_tab", { peerId, query, tab, limit }),
   deleteMessage: (messageId: string) => invoke<void>("delete_message", { messageId }),
   sendText: (peerId: string, body: string, replyToId?: string | null) =>
     invoke<MessageRecord>("send_text", { peerId, body, replyToId: replyToId ?? null }),
-  sendFile: (peerId: string, filePath: string, caption = "") =>
-    invoke<MessageRecord>("send_file", { peerId, filePath, caption }),
+  sendFile: (peerId: string, filePath: string, caption = "", replyToId?: string | null) =>
+    invoke<MessageRecord>("send_file", {
+      peerId,
+      filePath,
+      caption,
+      replyToId: replyToId ?? null,
+    }),
   syncPeer: (peerId: string) => invoke<SyncResult>("sync_peer", { peerId }),
   setPeerAddr: (peerId: string, addr: string) => invoke<void>("set_peer_addr", { peerId, addr }),
   downloadAttachment: (peerId: string, attachment: AttachmentRecord) =>
@@ -74,6 +100,8 @@ const tauriApi = {
   stageContentUri: (uri: string) => invoke<SharedItem>("stage_content_uri", { uri }),
   listPendingUpdate: () => invoke<PendingUpdateOffer | null>("list_pending_update"),
   clearPendingUpdate: () => invoke<void>("clear_pending_update"),
+  readOtaMetadata: (apkPath: string) =>
+    invoke<OtaSidecarMetadata | null>("read_ota_metadata", { apkPath }),
   getAppVersion: () => invoke<AppVersionInfo>("get_app_version"),
   canInstallUpdates: () => invoke<boolean>("can_install_updates"),
   openInstallPermissionSettings: () => invoke<void>("open_install_permission_settings"),
@@ -124,13 +152,23 @@ const tauriApi = {
   setAndroidBackgroundListen: (enabled: boolean) =>
     invoke<boolean>("set_android_background_listen", { enabled }),
   getDesktopPrefs: () => invoke<DesktopPrefs>("get_desktop_prefs"),
-  setDesktopPrefs: (minimizeToTray: boolean, desktopNotifications: boolean) =>
-    invoke<DesktopPrefs>("set_desktop_prefs", { minimizeToTray, desktopNotifications }),
+  setDesktopPrefs: (
+    minimizeToTray: boolean,
+    desktopNotifications: boolean,
+    hideNotificationText?: boolean,
+  ) =>
+    invoke<DesktopPrefs>("set_desktop_prefs", {
+      minimizeToTray,
+      desktopNotifications,
+      hideNotificationText: hideNotificationText ?? null,
+    }),
   getOnboardingDone: () => invoke<boolean>("get_onboarding_done"),
   completeOnboarding: () => invoke<void>("complete_onboarding"),
   shouldSkipOnboardingFlag: () => invoke<boolean>("should_skip_onboarding_flag"),
   exportChatHistory: (destPath?: string | null) =>
     invoke<ExportChatResult>("export_chat_history", { destPath: destPath ?? null }),
+  importChatHistory: (srcPath: string) =>
+    invoke<ImportChatResult>("import_chat_history", { srcPath }),
 
   pickFolder: async (): Promise<string | null> => {
     const picked = await open({ multiple: false, directory: true });
@@ -140,6 +178,15 @@ const tauriApi = {
   pickExportJsonPath: async (): Promise<string | null> => {
     const picked = await save({
       defaultPath: "super-send-chats.json",
+      filters: [{ name: "JSON Backup", extensions: ["json"] }],
+    });
+    return typeof picked === "string" ? picked : null;
+  },
+
+  pickImportJsonPath: async (): Promise<string | null> => {
+    const picked = await open({
+      multiple: false,
+      directory: false,
       filters: [{ name: "JSON Backup", extensions: ["json"] }],
     });
     return typeof picked === "string" ? picked : null;
@@ -162,6 +209,8 @@ const tauriApi = {
 
   openLocalFile: (path: string, mimeType?: string | null) =>
     invoke<void>("open_received_file", { path, mimeType: mimeType ?? null }),
+  shareLocalFile: (path: string, mimeType?: string | null) =>
+    invoke<void>("share_received_file", { path, mimeType: mimeType ?? null }),
   openExternalUrl: (url: string) => openUrl(url),
   revealLocalFile: (path: string) => invoke<void>("reveal_received_file", { path }),
 

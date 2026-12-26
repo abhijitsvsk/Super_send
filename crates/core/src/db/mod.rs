@@ -399,4 +399,180 @@ mod tests {
         assert_eq!(db.advance_peer_sync_seq_contiguous("phone").await.unwrap(), 3);
         assert_eq!(db.get_peer("phone").await.unwrap().unwrap().last_sync_seq, 3);
     }
+
+    #[tokio::test]
+    async fn batched_hydrate_messages_handles_over_500_rows_and_ordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("batch.db")).await.unwrap();
+
+        let mut tx = db.pool().begin().await.unwrap();
+        for i in 0..525i64 {
+            let id = format!("m-{i:04}");
+            sqlx::query(
+                "INSERT INTO messages
+                 (id, peer_id, sender_id, seq, kind, body, reply_to_id, extracted_urls, created_at, delivery_state)
+                 VALUES (?, 'peer-b', 'me', ?, 'file', ?, NULL, '[]', ?, 'delivered')",
+            )
+            .bind(&id)
+            .bind(i + 1)
+            .bind(format!("body-{i}"))
+            .bind(1000 + i)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+            if i % 3 == 0 {
+                // Two attachments with distinct timestamps to verify ASC ordering.
+                for (ord, name) in [(20, "second.bin"), (10, "first.bin")] {
+                    sqlx::query(
+                        "INSERT INTO attachments
+                         (id, message_id, blake3_hash, file_name, mime_type, size_bytes, local_path, thumb_bytes, created_at)
+                         VALUES (?, ?, ?, ?, 'application/octet-stream', 100, NULL, NULL, ?)",
+                    )
+                    .bind(format!("att-{i}-{ord}"))
+                    .bind(&id)
+                    .bind(format!("hash-{i}-{ord}"))
+                    .bind(name)
+                    .bind(1000 + i + ord)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+        tx.commit().await.unwrap();
+
+        let all = db.list_all_messages_for_export().await.unwrap();
+        assert_eq!(all.len(), 525);
+        for (idx, msg) in all.iter().enumerate() {
+            if idx % 3 == 0 {
+                assert_eq!(msg.attachments.len(), 2);
+                assert_eq!(msg.attachments[0].file_name, "first.bin");
+                assert_eq!(msg.attachments[1].file_name, "second.bin");
+            } else {
+                assert!(msg.attachments.is_empty());
+            }
+        }
+
+        // Verify snippet & attachment lookup helpers return exact metadata.
+        let snip = db.get_message_snippet("m-0000").await.unwrap().unwrap();
+        assert_eq!(snip.0, "file");
+        assert_eq!(snip.1, "body-0");
+        assert_eq!(snip.2.as_deref(), Some("first.bin"));
+        let peer_file = db
+            .find_peer_and_file_name_for_attachment("att-0-10")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer_file.0, "peer-b");
+        assert_eq!(peer_file.1, "first.bin");
+    }
+
+    #[tokio::test]
+    async fn cursor_pagination_and_backup_import_preserve_seq_monotonicity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("page.db")).await.unwrap();
+
+        // Three messages share the exact same timestamp to test composite tie-breaking.
+        for id in ["p-a", "p-b", "p-c", "p-d"] {
+            let msg = MessageRecord {
+                id: id.into(),
+                peer_id: "peer-x".into(),
+                sender_id: "me".into(),
+                seq: match id {
+                    "p-a" => 1,
+                    "p-b" => 2,
+                    "p-c" => 3,
+                    _ => 4,
+                },
+                kind: "text".into(),
+                body: id.into(),
+                reply_to_id: None,
+                extracted_urls: vec![],
+                created_at: 5000,
+                delivery_state: "delivered".into(),
+                attachments: vec![],
+            };
+            db.insert_message(&msg).await.unwrap();
+        }
+
+        let page1 = db
+            .list_messages_tab_before("peer-x", "all", 2, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            page1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["p-c", "p-d"]
+        );
+        let page2 = db
+            .list_messages_tab_before("peer-x", "all", 2, Some(page1[0].created_at), Some(&page1[0].id))
+            .await
+            .unwrap();
+        assert_eq!(
+            page2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["p-a", "p-b"]
+        );
+        let page3 = db
+            .list_messages_tab_before("peer-x", "all", 2, Some(page2[0].created_at), Some(&page2[0].id))
+            .await
+            .unwrap();
+        assert!(page3.is_empty());
+
+        // Backup import: untrusted peer stays untrusted, duplicates ignored, last_sent_seq advances.
+        let fake_peer = crate::db::peers::PeerRecord {
+            node_id: "peer-imported".into(),
+            display_name: "Imported Phone".into(),
+            device_kind: "android".into(),
+            trusted: true, // MUST be forced to 0 on import!
+            last_addrs: vec![],
+            last_sync_seq: 10,
+            last_seen_at: 9999,
+            paired_at: None,
+        };
+        let imported_msgs = vec![
+            MessageRecord {
+                id: "p-d".into(), // duplicate id/seq
+                peer_id: "peer-x".into(),
+                sender_id: "me".into(),
+                seq: 4,
+                kind: "text".into(),
+                body: "dup".into(),
+                reply_to_id: None,
+                extracted_urls: vec![],
+                created_at: 5000,
+                delivery_state: "delivered".into(),
+                attachments: vec![],
+            },
+            MessageRecord {
+                id: "imp-42".into(),
+                peer_id: "peer-imported".into(),
+                sender_id: "me".into(),
+                seq: 42,
+                kind: "text".into(),
+                body: "from backup".into(),
+                reply_to_id: None,
+                extracted_urls: vec![],
+                created_at: 6000,
+                delivery_state: "delivered".into(),
+                attachments: vec![],
+            },
+        ];
+
+        let count1 = db
+            .import_backup_data(&[fake_peer.clone()], &imported_msgs)
+            .await
+            .unwrap();
+        assert_eq!(count1, 1);
+        assert!(!db.is_peer_trusted("peer-imported").await.unwrap());
+        assert_eq!(db.next_seq("me").await.unwrap(), 43);
+        assert_eq!(db.search_messages("backup", 10).await.unwrap().len(), 1);
+
+        // Re-importing the same backup is strictly idempotent.
+        let count2 = db
+            .import_backup_data(&[fake_peer], &imported_msgs)
+            .await
+            .unwrap();
+        assert_eq!(count2, 0);
+        assert_eq!(db.next_seq("me").await.unwrap(), 43);
+    }
 }

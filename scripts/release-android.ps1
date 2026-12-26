@@ -40,7 +40,7 @@ Write-Host "Building Super Send Android ARM64 release v$finalName (versionCode=$
 $env:ANDROID_HOME = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "$env:LOCALAPPDATA\Android\Sdk" }
 $env:NDK_HOME = if ($env:NDK_HOME) { $env:NDK_HOME } else { "$env:ANDROID_HOME\ndk\28.2.13676358" }
 $env:JAVA_HOME = if ($env:JAVA_HOME) { $env:JAVA_HOME } else { "C:\Program Files\Eclipse Adoptium\jdk-17.0.21.9-hotspot" }
-$env:PATH = "C:\Users\jithu\AppData\Roaming\npm;$env:USERPROFILE\.cargo\bin;$env:JAVA_HOME\bin;$env:ANDROID_HOME\platform-tools;$env:PATH"
+$env:PATH = "$env:APPDATA\npm;$env:USERPROFILE\.cargo\bin;$env:JAVA_HOME\bin;$env:ANDROID_HOME\platform-tools;$env:PATH"
 $env:GRADLE_OPTS = "-Dorg.gradle.project.requireReleaseSigning=true"
 
 Push-Location $tauriDir
@@ -58,13 +58,28 @@ if (-not (Test-Path $apk)) {
     throw "Expected APK not found at $apk"
 }
 
-$sizeMB = [math]::Round((Get-Item $apk).Length / 1MB, 2)
+$apkItem = Get-Item $apk
+$sizeBytes = [int64]$apkItem.Length
+$sizeMB = [math]::Round($sizeBytes / 1MB, 2)
+$sidecarPath = [System.IO.Path]::ChangeExtension($apk, ".json")
+$meta = [ordered]@{
+    version_name = $finalName
+    version_code = $finalCode
+    abi          = "arm64-v8a"
+    file_name    = $apkItem.Name
+    size_bytes   = $sizeBytes
+    apk_path     = $apk
+    built_at     = (Get-Date).ToUniversalTime().ToString("o")
+}
+[System.IO.File]::WriteAllText($sidecarPath, ($meta | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+
 $apksigner = Get-ChildItem (Join-Path $env:ANDROID_HOME "build-tools") -Filter "apksigner.bat" -Recurse |
     Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
 
 Write-Host ""
 Write-Host "APK Ready:"
 Write-Host "  Path:        $apk"
+Write-Host "  Metadata:    $sidecarPath"
 Write-Host "  Version:     $finalName (versionCode=$finalCode)"
 Write-Host "  Size:        $sizeMB MB"
 if ($apksigner) {

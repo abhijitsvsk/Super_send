@@ -22,6 +22,10 @@ pub enum InboxEvent {
         #[serde(default)]
         sas: Option<String>,
     },
+    PeerRenamed {
+        node_id: String,
+        display_name: String,
+    },
     PeerOnline {
         node_id: String,
         display_name: String,
@@ -59,11 +63,18 @@ pub enum InboxEvent {
     },
     TransferFailed {
         transfer_id: String,
+        #[serde(default)]
+        attachment_id: String,
         error: String,
     },
     TransferCancelled {
         transfer_id: String,
         attachment_id: String,
+    },
+    TransferSavedOnPeer {
+        peer_id: String,
+        attachment_id: String,
+        blake3_hash: String,
     },
     PeerDownloadedFile {
         peer_id: String,

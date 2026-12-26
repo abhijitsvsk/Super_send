@@ -249,11 +249,37 @@ export const mockApi = {
   }),
   respondPairingApproval: async () => true,
   listPeers: async () => MOCK_PEERS,
-  listMessagesTab: async (peerId: string, tab: FilterTab) =>
-    filterTab(
+  listMessagesTab: async (
+    peerId: string,
+    tab: FilterTab,
+    limit = 200,
+    beforeCreatedAt?: number | null,
+    beforeId?: string | null,
+  ) => {
+    let rows = filterTab(
       mockMessages.filter((m) => m.peer_id === peerId),
       tab,
-    ),
+    );
+    if (beforeCreatedAt != null) {
+      rows = rows.filter(
+        (m) =>
+          m.created_at < beforeCreatedAt ||
+          (m.created_at === beforeCreatedAt && (beforeId ? m.id < beforeId : false)),
+      );
+    }
+    return rows.slice(-limit);
+  },
+  getMessageSnippet: async (messageId: string) => {
+    const m = mockMessages.find((x) => x.id === messageId);
+    if (!m) return null;
+    return {
+      kind: m.kind,
+      body: m.body,
+      file_name: m.attachments[0]?.file_name ?? null,
+    };
+  },
+  listSavedAttachments: async () => [] as string[],
+  checkMissingAttachments: async () => [] as string[],
   searchMessagesTab: async (peerId: string, query: string, tab: FilterTab) => {
     const q = query.trim().toLowerCase();
     return filterTab(
@@ -286,7 +312,7 @@ export const mockApi = {
     mockMessages = [...mockMessages, msg];
     return msg;
   },
-  sendFile: async (peerId: string, filePath: string, caption = "") => {
+  sendFile: async (peerId: string, filePath: string, caption = "", replyToId?: string | null) => {
     const name = filePath.split(/[\\/]/).pop() ?? "shared_file.pdf";
     const msg: MessageRecord = {
       id: `mock-file-${Date.now()}`,
@@ -295,7 +321,7 @@ export const mockApi = {
       seq: mockMessages.length + 1,
       kind: "file",
       body: caption,
-      reply_to_id: null,
+      reply_to_id: replyToId ?? null,
       extracted_urls: [],
       created_at: Date.now(),
       delivery_state: "delivered",
@@ -353,6 +379,7 @@ export const mockApi = {
   clearPendingUpdate: async () => {
     mockUpdate = null;
   },
+  readOtaMetadata: async () => null,
   getAppVersion: async (): Promise<AppVersionInfo> => ({
     versionName: "1.0.0",
     versionCode: 1010,
@@ -428,10 +455,16 @@ export const mockApi = {
   getDesktopPrefs: async () => ({
     minimize_to_tray: true,
     desktop_notifications: true,
+    hide_notification_text: false,
   }),
-  setDesktopPrefs: async (minimize_to_tray: boolean, desktop_notifications: boolean) => ({
+  setDesktopPrefs: async (
+    minimize_to_tray: boolean,
+    desktop_notifications: boolean,
+    hide_notification_text?: boolean,
+  ) => ({
     minimize_to_tray,
     desktop_notifications,
+    hide_notification_text: hide_notification_text ?? false,
   }),
   getOnboardingDone: async () => {
     try {
@@ -448,11 +481,14 @@ export const mockApi = {
     count: mockMessages.length,
     path: "super-send-chats.json",
   }),
+  importChatHistory: async () => ({ imported_count: 0 }),
   pickFolder: async () => "D:/SuperSend",
   pickExportJsonPath: async () => "C:/Documents/super-send-chats.json",
+  pickImportJsonPath: async () => "C:/Documents/super-send-chats.json",
   pickFiles: async () => ["C:/Documents/project_slides.pptx"],
   pickApkFile: async () => "C:/Releases/SuperSend-arm64-v1.0.1.apk",
   openLocalFile: async () => {},
+  shareLocalFile: async () => {},
   openExternalUrl: async (url: string) => {
     window.open(url, "_blank", "noopener,noreferrer");
   },
