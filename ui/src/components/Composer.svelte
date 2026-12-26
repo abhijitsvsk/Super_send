@@ -10,7 +10,11 @@
 
   $effect(() => {
     const valid = new Set(store.peers.map((p) => p.node_id));
-    extraTargetIds = extraTargetIds.filter((id) => valid.has(id) && id !== store.activePeerId);
+    const current = extraTargetIds;
+    const next = current.filter((id) => valid.has(id) && id !== store.activePeerId);
+    if (next.length !== current.length) {
+      extraTargetIds = next;
+    }
   });
 
   function toggleExtraTarget(peerId: string) {
@@ -338,7 +342,9 @@
       rows="1"
       placeholder={store.stagedFiles.length > 0
         ? "Add a caption…"
-        : `Message ${store.activeTitle} or drop files…`}
+        : store.isAndroid
+          ? "Message…"
+          : `Message ${store.activeTitle}…`}
       aria-label="Message input"
     ></textarea>
 
@@ -546,6 +552,9 @@
   }
   textarea::placeholder {
     color: var(--ink-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .icon-btn {
@@ -583,5 +592,24 @@
   .send-btn:disabled {
     opacity: 0.4;
     cursor: default;
+  }
+
+  @media (max-width: 759px) {
+    .composer-wrap {
+      padding: 6px 8px max(8px, env(safe-area-inset-bottom));
+    }
+    .composer {
+      gap: 4px;
+      padding: 5px 6px;
+    }
+    .icon-btn,
+    .send-btn {
+      width: 32px;
+      height: 32px;
+    }
+    textarea {
+      padding: 6px 4px;
+      min-width: 0;
+    }
   }
 </style>

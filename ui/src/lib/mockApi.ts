@@ -394,7 +394,7 @@ export const mockApi = {
   readOtaMetadata: async () => null,
   getAppVersion: async (): Promise<AppVersionInfo> => ({
     versionName: "1.0.0",
-    versionCode: 1012,
+    versionCode: 1013,
     abi: "x86_64",
     certSha256: "preview",
     updatesDir: null,

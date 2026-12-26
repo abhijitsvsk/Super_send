@@ -1263,7 +1263,9 @@
     .quick-actions {
       gap: 4px;
       padding: 4px;
-      top: -18px;
+      top: auto;
+      bottom: 30px;
+      right: 6px;
     }
     .qa-btn {
       width: 34px;

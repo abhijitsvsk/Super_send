@@ -14,7 +14,7 @@
 
 <p>
   <a href="https://github.com/abhijitsvsk/Super_send/actions"><img alt="CI Status" src="https://img.shields.io/github/actions/workflow/status/abhijitsvsk/Super_send/android-e2e.yml?style=flat-square&label=CI&color=111111" /></a>
-  <img alt="Version" src="https://img.shields.io/badge/version-1.0.0%20(vCode%201012)-111111?style=flat-square" />
+  <img alt="Version" src="https://img.shields.io/badge/version-1.0.0%20(vCode%201013)-111111?style=flat-square" />
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Android%20%7C%20Windows%20%7C%20Fedora-1f1f24?style=flat-square" />
   <img alt="Transport" src="https://img.shields.io/badge/QUIC-BBR3%20%C2%B7%20Relay%20Disabled-27272a?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-3f3f46?style=flat-square" />
