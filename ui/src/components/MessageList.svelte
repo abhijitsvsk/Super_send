@@ -17,8 +17,9 @@
   let scroller = $state<HTMLDivElement | null>(null);
   let brokenImages = $state<Record<string, boolean>>({});
   let openMenuMsgId = $state<string | null>(null);
-  let lightbox = $state<{ msg: MessageRecord; att: AttachmentRecord; url: string | null; loading: boolean } | null>(null);
+  let lightbox = $state<{ msg: MessageRecord; att: AttachmentRecord; url: string | null; isThumb: boolean; loading: boolean } | null>(null);
   let lbZoom = $state(1);
+  let lbPortrait = $state(false);
 
   const chatImages = $derived.by(() => {
     const items: { msg: MessageRecord; att: AttachmentRecord }[] = [];
@@ -151,37 +152,41 @@
 
   async function openLightbox(msg: MessageRecord, att: AttachmentRecord) {
     lbZoom = 1;
+    lbPortrait = false;
     const thumb = api.thumbDataUrl(att.thumb_bytes);
-    lightbox = { msg, att, url: thumb, loading: true };
+    lightbox = { msg, att, url: thumb, isThumb: Boolean(thumb), loading: true };
     const missing = !store.isAndroid && Boolean(store.missingAttachments[att.id]);
     if (att.local_path && !att.local_path.startsWith("content://")) {
       if (missing) {
-        lightbox = { msg, att, url: thumb, loading: false };
+        lightbox = { msg, att, url: thumb, isThumb: Boolean(thumb), loading: false };
         return;
       }
       const fullUrl = api.filePreviewUrl(att.local_path);
       if (fullUrl) {
-        lightbox = { msg, att, url: fullUrl, loading: false };
+        lightbox = { msg, att, url: fullUrl, isThumb: false, loading: false };
         return;
       }
     }
     if (att.local_path && att.local_path.startsWith("content://")) {
-      lightbox = { msg, att, url: thumb, loading: false };
+      lightbox = { msg, att, url: thumb, isThumb: Boolean(thumb), loading: false };
       return;
     }
     const previewPath = await store.previewAttachment(msg.peer_id, att);
     if (!lightbox || lightbox.att.id !== att.id) return;
     if (previewPath) {
       const fullUrl = api.filePreviewUrl(previewPath);
-      lightbox = { msg, att, url: fullUrl ?? thumb, loading: false };
-    } else {
-      lightbox = { msg, att, url: thumb, loading: false };
+      if (fullUrl) {
+        lightbox = { msg, att, url: fullUrl, isThumb: false, loading: false };
+        return;
+      }
     }
+    lightbox = { msg, att, url: thumb, isThumb: Boolean(thumb), loading: false };
   }
 
   function closeLightbox() {
     lightbox = null;
     lbZoom = 1;
+    lbPortrait = false;
   }
 
   async function shareAtt(att: AttachmentRecord) {
@@ -772,8 +777,17 @@
         <img
           src={lightbox.url}
           alt={lightbox.att.file_name}
+          class:is-thumb={lightbox.isThumb && lbZoom === 1}
           class:zoomed={lbZoom > 1}
-          style={lbZoom > 1 ? `width: ${lbZoom * 100}%; max-width: none; max-height: none;` : ""}
+          style={lbZoom > 1
+            ? lbPortrait
+              ? `height: ${lbZoom * 100}%; width: auto; max-width: none; max-height: none;`
+              : `width: ${lbZoom * 100}%; height: auto; max-width: none; max-height: none;`
+            : ""}
+          onload={(e) => {
+            const img = e.currentTarget as HTMLImageElement;
+            lbPortrait = img.naturalHeight > img.naturalWidth;
+          }}
           onclick={(e) => e.stopPropagation()}
           ondblclick={(e) => {
             e.stopPropagation();
@@ -783,9 +797,9 @@
             if (!lightbox) return;
             const thumb = api.thumbDataUrl(lightbox.att.thumb_bytes);
             if (thumb && lightbox.url !== thumb) {
-              lightbox = { ...lightbox, url: thumb, loading: false };
+              lightbox = { ...lightbox, url: thumb, isThumb: true, loading: false };
             } else {
-              lightbox = { ...lightbox, url: null, loading: false };
+              lightbox = { ...lightbox, url: null, isThumb: false, loading: false };
             }
           }}
         />
@@ -810,6 +824,8 @@
 
       {#if lightbox.loading}
         <span class="lb-loading">Loading full resolution…</span>
+      {:else if lightbox.isThumb && lightbox.url}
+        <span class="lb-loading">Thumbnail preview · reconnect {store.activeTitle} or tap Save for full quality</span>
       {/if}
     </div>
   </div>
@@ -1432,6 +1448,13 @@
     box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
     cursor: zoom-in;
     user-select: none;
+  }
+  .lightbox-stage img.is-thumb {
+    width: 100%;
+    height: 100%;
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
   }
   .lightbox-stage img.zoomed {
     cursor: zoom-out;
