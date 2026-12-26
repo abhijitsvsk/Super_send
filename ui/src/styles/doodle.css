@@ -11,9 +11,6 @@
   .sidebar {
     border-right: none !important;
   }
-  .file-card {
-    flex-wrap: wrap;
-  }
 }
 
 .sidebar-header,
@@ -66,6 +63,15 @@
 }
 
 /* Hand-drawn buttons with physical sketch press-in feedback */
+.chip-btn {
+  border: 1.5px solid var(--border-strong) !important;
+  border-radius: var(--radius-pill) !important;
+  box-shadow: none !important;
+  font-family: var(--font-display) !important;
+  letter-spacing: 0.01em;
+  transition: transform 110ms ease, background var(--t-fast) ease !important;
+}
+
 .primary-pair-btn,
 .pair-cta,
 .send-btn,
@@ -73,7 +79,6 @@
 .btn-secondary,
 .footer-btn,
 .mini-pair-btn,
-.chip-btn,
 .danger-btn,
 .ghost-btn,
 .chip-send {
@@ -145,7 +150,12 @@
   box-shadow: var(--shadow-sm);
 }
 
-.file-card,
+.file-card {
+  border: 1.5px solid var(--border-soft) !important;
+  border-radius: var(--radius-sm) !important;
+  box-shadow: none;
+}
+
 .url-card,
 .reply-ref,
 .reply-bar,

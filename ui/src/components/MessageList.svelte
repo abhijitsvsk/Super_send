@@ -18,6 +18,46 @@
   let brokenImages = $state<Record<string, boolean>>({});
   let openMenuMsgId = $state<string | null>(null);
   let lightbox = $state<{ msg: MessageRecord; att: AttachmentRecord; url: string | null; loading: boolean } | null>(null);
+  let lbZoom = $state(1);
+
+  const chatImages = $derived.by(() => {
+    const items: { msg: MessageRecord; att: AttachmentRecord }[] = [];
+    for (const m of store.messages) {
+      for (const a of m.attachments) {
+        if (isImageMime(a.mime_type, a.file_name)) {
+          items.push({ msg: m, att: a });
+        }
+      }
+    }
+    return items;
+  });
+
+  const lightboxIndex = $derived.by(() => {
+    if (!lightbox) return -1;
+    const id = lightbox.att.id;
+    return chatImages.findIndex((x) => x.att.id === id);
+  });
+
+  function stepLightbox(delta: number) {
+    if (!lightbox || chatImages.length < 2) return;
+    const idx = lightboxIndex;
+    if (idx < 0) return;
+    const nextIdx = (idx + delta + chatImages.length) % chatImages.length;
+    const next = chatImages[nextIdx];
+    void openLightbox(next.msg, next.att);
+  }
+
+  function zoomLightbox(next: number) {
+    lbZoom = Math.min(4, Math.max(1, Math.round(next * 100) / 100));
+  }
+
+  function onLightboxWheel(e: WheelEvent) {
+    if (!lightbox) return;
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      zoomLightbox(lbZoom + (e.deltaY < 0 ? 0.25 : -0.25));
+    }
+  }
   let lastCount = 0;
   let lastTailId: string | null = null;
   let lastPeerId: string | null = null;
@@ -110,6 +150,7 @@
   }
 
   async function openLightbox(msg: MessageRecord, att: AttachmentRecord) {
+    lbZoom = 1;
     const thumb = api.thumbDataUrl(att.thumb_bytes);
     lightbox = { msg, att, url: thumb, loading: true };
     const missing = !store.isAndroid && Boolean(store.missingAttachments[att.id]);
@@ -140,6 +181,7 @@
 
   function closeLightbox() {
     lightbox = null;
+    lbZoom = 1;
   }
 
   async function shareAtt(att: AttachmentRecord) {
@@ -269,6 +311,12 @@
     if (e.key === "Escape") {
       if (lightbox) closeLightbox();
       if (openMenuMsgId) openMenuMsgId = null;
+    } else if (lightbox) {
+      if (e.key === "ArrowLeft") stepLightbox(-1);
+      else if (e.key === "ArrowRight") stepLightbox(1);
+      else if (e.key === "+" || e.key === "=") zoomLightbox(lbZoom + 0.5);
+      else if (e.key === "-") zoomLightbox(lbZoom - 0.5);
+      else if (e.key === "0") zoomLightbox(1);
     }
   }}
   onclick={() => {
@@ -397,93 +445,97 @@
                     </button>
                   {/if}
 
-                  <div class="file-card">
-                    <div class="file-badge">{fileExtLabel(att.file_name)}</div>
-                    <div class="file-meta">
-                      <span class="file-name" title={att.file_name}>{att.file_name}</span>
-                      <span class="file-sub tabular">
-                        {formatBytes(att.size_bytes)}
-                        {#if prog}
-                          · {prog.direction === "send" ? "Sending" : "Downloading"}
-                          · {formatMbps(prog.speed_bps)}
-                          · {prog.total_bytes > 0
-                            ? `${Math.min(100, Math.round((prog.bytes_done / prog.total_bytes) * 100))}%`
-                            : "…"}
-                        {:else if failedErr}
-                          · Failed
-                        {:else if mine && savedOnPeer}
-                          · <span class="saved-peer">Saved on {store.activePeer?.device_kind.toLowerCase() === "android" ? "Phone" : store.activeTitle}</span>{#if sourceMissing} · <span class="missing-badge">Source missing</span>{/if}
-                        {:else if sourceMissing}
-                          · <span class="missing-badge">Source missing</span>
-                        {:else if att.local_path}
-                          · Saved
+                  <div class="file-card" class:compact-only={!(prog && prog.direction !== "send") && !(att.local_path && !sourceMissing) && mine}>
+                    <div class="file-top">
+                      <div class="file-badge">{fileExtLabel(att.file_name)}</div>
+                      <div class="file-meta">
+                        <span class="file-name" title={att.file_name}>{att.file_name}</span>
+                        <span class="file-sub tabular">
+                          {formatBytes(att.size_bytes)}
+                          {#if prog}
+                            · {prog.direction === "send" ? "Sending" : "Downloading"}
+                            · {formatMbps(prog.speed_bps)}
+                            · {prog.total_bytes > 0
+                              ? `${Math.min(100, Math.round((prog.bytes_done / prog.total_bytes) * 100))}%`
+                              : "…"}
+                          {:else if failedErr}
+                            · Failed
+                          {:else if mine && savedOnPeer}
+                            · <span class="saved-peer">Saved on {store.activePeer?.device_kind.toLowerCase() === "android" ? "Phone" : store.activeTitle}</span>{#if sourceMissing} · <span class="missing-badge">Source missing</span>{/if}
+                          {:else if sourceMissing}
+                            · <span class="missing-badge">Source missing</span>
+                          {:else if att.local_path}
+                            · Saved
+                          {:else if !mine}
+                            · Not downloaded
+                          {/if}
+                        </span>
+                      </div>
+                    </div>
+                    {#if (prog && prog.direction !== "send") || (att.local_path && !sourceMissing) || !mine}
+                      <div class="file-actions">
+                        {#if prog && prog.direction !== "send"}
+                          <button
+                            type="button"
+                            class="chip-btn"
+                            onclick={() => store.cancelTransfer(att.id)}
+                            aria-label="Cancel download"
+                          >
+                            <Icon name="close" size={13} />
+                            Cancel
+                          </button>
+                        {:else if att.local_path && !sourceMissing}
+                          <button
+                            type="button"
+                            class="chip-btn"
+                            onclick={() => (isImg ? void openLightbox(msg, att) : void openAtt(msg, att))}
+                          >
+                            <Icon name="external" size={13} />
+                            Open
+                          </button>
+                          {#if store.isAndroid}
+                            <button
+                              type="button"
+                              class="chip-icon"
+                              onclick={() => void shareAtt(att)}
+                              title="Share"
+                              aria-label="Share file"
+                            >
+                              <Icon name="share" size={14} />
+                            </button>
+                          {:else}
+                            <button
+                              type="button"
+                              class="chip-icon"
+                              onclick={() => revealAtt(att)}
+                              title="Show in folder"
+                              aria-label="Show in folder"
+                            >
+                              <Icon name="folder" size={14} />
+                            </button>
+                          {/if}
                         {:else if !mine}
-                          · Not downloaded
-                        {/if}
-                      </span>
-                    </div>
-                    <div class="file-actions">
-                      {#if prog && prog.direction !== "send"}
-                        <button
-                          type="button"
-                          class="chip-btn"
-                          onclick={() => store.cancelTransfer(att.id)}
-                          aria-label="Cancel download"
-                        >
-                          <Icon name="close" size={13} />
-                          Cancel
-                        </button>
-                      {:else if att.local_path && !sourceMissing}
-                        <button
-                          type="button"
-                          class="chip-btn"
-                          onclick={() => (isImg ? void openLightbox(msg, att) : void openAtt(msg, att))}
-                        >
-                          <Icon name="external" size={13} />
-                          Open
-                        </button>
-                        {#if store.isAndroid}
                           <button
                             type="button"
-                            class="chip-icon"
-                            onclick={() => void shareAtt(att)}
-                            title="Share"
-                            aria-label="Share file"
+                            class="chip-btn"
+                            onclick={() => (isImg ? void openLightbox(msg, att) : void openAtt(msg, att))}
+                            title="Open using temporary preview (auto-clears in 24h)"
                           >
-                            <Icon name="share" size={14} />
+                            <Icon name="external" size={13} />
+                            Open
                           </button>
-                        {:else}
                           <button
                             type="button"
-                            class="chip-icon"
-                            onclick={() => revealAtt(att)}
-                            title="Show in folder"
-                            aria-label="Show in folder"
+                            class="chip-btn primary-chip"
+                            onclick={() => downloadAtt(msg, att)}
+                            title={failedErr ? "Retry saving to your folder" : "Save permanently to your folder"}
                           >
-                            <Icon name="folder" size={14} />
+                            <Icon name={failedErr ? "refresh" : "download"} size={13} />
+                            {failedErr ? "Retry" : "Download"}
                           </button>
                         {/if}
-                      {:else if !mine}
-                        <button
-                          type="button"
-                          class="chip-btn"
-                          onclick={() => (isImg ? void openLightbox(msg, att) : void openAtt(msg, att))}
-                          title="Open using temporary preview (auto-clears in 24h)"
-                        >
-                          <Icon name="external" size={13} />
-                          Open
-                        </button>
-                        <button
-                          type="button"
-                          class="chip-btn"
-                          onclick={() => downloadAtt(msg, att)}
-                          title={failedErr ? "Retry saving to your folder" : "Save permanently to your folder"}
-                        >
-                          <Icon name={failedErr ? "refresh" : "download"} size={13} />
-                          {failedErr ? "Retry" : "Download"}
-                        </button>
-                      {/if}
-                    </div>
+                      </div>
+                    {/if}
                   </div>
 
                   {#if prog && prog.total_bytes > 0}
@@ -624,17 +676,51 @@
 {#if lightbox}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="lightbox-backdrop anim-modal-backdrop" onclick={closeLightbox}>
+  <div class="lightbox-backdrop anim-modal-backdrop" onclick={closeLightbox} onwheel={onLightboxWheel}>
     <div class="lightbox-bar" onclick={(e) => e.stopPropagation()}>
       <div class="lightbox-meta">
         <strong title={lightbox.att.file_name}>{lightbox.att.file_name}</strong>
-        <span class="tabular">{formatBytes(lightbox.att.size_bytes)}</span>
+        <span class="tabular">
+          {formatBytes(lightbox.att.size_bytes)}{#if chatImages.length > 1 && lightboxIndex >= 0} · {lightboxIndex + 1} / {chatImages.length}{/if}
+        </span>
       </div>
       <div class="lightbox-actions">
+        {#if !store.isAndroid}
+          <div class="lb-zoom-group" aria-label="Zoom controls">
+            <button
+              type="button"
+              class="lb-tool-btn"
+              disabled={lbZoom <= 1}
+              onclick={() => zoomLightbox(lbZoom - 0.5)}
+              title="Zoom out (-)"
+              aria-label="Zoom out"
+            >
+              −
+            </button>
+            <button
+              type="button"
+              class="lb-tool-btn lb-zoom-readout tabular"
+              onclick={() => zoomLightbox(1)}
+              title="Fit to screen (0)"
+            >
+              {lbZoom === 1 ? "Fit" : `${Math.round(lbZoom * 100)}%`}
+            </button>
+            <button
+              type="button"
+              class="lb-tool-btn"
+              disabled={lbZoom >= 4}
+              onclick={() => zoomLightbox(lbZoom + 0.5)}
+              title="Zoom in (+)"
+              aria-label="Zoom in"
+            >
+              +
+            </button>
+          </div>
+        {/if}
         {#if !lightbox.att.local_path}
           <button
             type="button"
-            class="chip-btn"
+            class="lb-pill-btn"
             onclick={() => lightbox && void downloadAtt(lightbox.msg, lightbox.att)}
           >
             <Icon name="download" size={14} />
@@ -644,7 +730,7 @@
           {#if store.isAndroid}
             <button
               type="button"
-              class="chip-btn"
+              class="lb-pill-btn"
               onclick={() => lightbox && void shareAtt(lightbox.att)}
             >
               <Icon name="share" size={14} />
@@ -653,23 +739,46 @@
           {/if}
           <button
             type="button"
-            class="chip-btn"
+            class="lb-pill-btn"
             onclick={() => lightbox && void openAtt(lightbox.msg, lightbox.att)}
           >
             <Icon name="external" size={14} />
             Open
           </button>
         {/if}
-        <button type="button" class="lb-close" onclick={closeLightbox} aria-label="Close viewer">
+        <button type="button" class="lb-close" onclick={closeLightbox} aria-label="Close viewer" title="Close (Esc)">
           <Icon name="close" size={18} />
         </button>
       </div>
     </div>
-    <div class="lightbox-stage" onclick={(e) => e.stopPropagation()}>
+    <div class="lightbox-stage" class:zoomed={lbZoom > 1} onclick={closeLightbox}>
+      {#if chatImages.length > 1 && lbZoom === 1}
+        <button
+          type="button"
+          class="lb-nav prev"
+          onclick={(e) => {
+            e.stopPropagation();
+            stepLightbox(-1);
+          }}
+          aria-label="Previous image"
+          title="Previous (←)"
+        >
+          <Icon name="back" size={20} />
+        </button>
+      {/if}
+
       {#if lightbox.url}
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <img
           src={lightbox.url}
           alt={lightbox.att.file_name}
+          class:zoomed={lbZoom > 1}
+          style={lbZoom > 1 ? `width: ${lbZoom * 100}%; max-width: none; max-height: none;` : ""}
+          onclick={(e) => e.stopPropagation()}
+          ondblclick={(e) => {
+            e.stopPropagation();
+            zoomLightbox(lbZoom > 1 ? 1 : 2);
+          }}
           onerror={() => {
             if (!lightbox) return;
             const thumb = api.thumbDataUrl(lightbox.att.thumb_bytes);
@@ -683,6 +792,22 @@
       {:else}
         <p class="lb-empty">Preview unavailable</p>
       {/if}
+
+      {#if chatImages.length > 1 && lbZoom === 1}
+        <button
+          type="button"
+          class="lb-nav next"
+          onclick={(e) => {
+            e.stopPropagation();
+            stepLightbox(1);
+          }}
+          aria-label="Next image"
+          title="Next (→)"
+        >
+          <Icon name="back" size={20} />
+        </button>
+      {/if}
+
       {#if lightbox.loading}
         <span class="lb-loading">Loading full resolution…</span>
       {/if}
@@ -904,16 +1029,27 @@
 
   .file-card {
     display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 9px 10px;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 10px;
     border-radius: 10px;
     background: rgba(128, 136, 168, 0.08);
     border: 1px solid var(--border);
+    min-width: 0;
+  }
+  .file-card.compact-only {
+    gap: 0;
+  }
+
+  .file-top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
   }
 
   .file-badge {
-    min-width: 42px;
+    min-width: 40px;
     height: 36px;
     padding: 0 6px;
     border-radius: 8px;
@@ -933,39 +1069,57 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
+    gap: 2px;
   }
 
   .file-name {
-    font-size: 13px;
+    font-size: 13.5px;
     font-weight: 600;
+    line-height: 1.28;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    word-break: break-word;
   }
 
   .file-sub {
     font-size: 11.5px;
+    line-height: 1.25;
     color: var(--ink-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .file-actions {
     display: flex;
     align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
+    flex-wrap: wrap;
+    gap: 6px;
+    border-top: 1px dashed var(--border-soft);
+    padding-top: 7px;
   }
 
   .chip-btn {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    justify-content: center;
+    gap: 5px;
     border: 1px solid var(--accent-border);
     background: var(--accent-soft);
     color: var(--accent);
     font-size: 12px;
     font-weight: 600;
-    padding: 5px 9px;
+    padding: 4px 11px;
     border-radius: 8px;
+    white-space: nowrap;
+  }
+  .chip-btn.primary-chip {
+    background: var(--accent);
+    color: var(--accent-ink);
   }
   .chip-btn:hover {
     background: var(--accent);
@@ -1084,6 +1238,10 @@
     opacity: 1;
     transform: translateY(0);
     pointer-events: auto;
+    z-index: 10;
+  }
+  .bubble.menu-open {
+    z-index: 5;
   }
 
   .meta-more-btn {
@@ -1144,19 +1302,24 @@
   .lightbox-backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(8, 10, 14, 0.92);
+    background: rgba(8, 10, 14, 0.94);
     z-index: 85;
     display: flex;
     flex-direction: column;
-    backdrop-filter: blur(6px);
+    overflow: hidden;
+    backdrop-filter: blur(8px);
   }
   .lightbox-bar {
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: max(12px, env(safe-area-inset-top)) 16px 12px;
+    padding: max(10px, env(safe-area-inset-top)) 16px 10px;
+    background: rgba(8, 10, 14, 0.65);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     color: #fff;
+    z-index: 2;
   }
   .lightbox-meta {
     min-width: 0;
@@ -1164,13 +1327,13 @@
     flex-direction: column;
   }
   .lightbox-meta strong {
-    font-size: 14px;
+    font-size: 13.5px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .lightbox-meta span {
-    font-size: 12px;
+    font-size: 11.5px;
     opacity: 0.72;
   }
   .lightbox-actions {
@@ -1179,9 +1342,56 @@
     gap: 8px;
     flex-shrink: 0;
   }
+  .lb-zoom-group {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.06);
+    overflow: hidden;
+  }
+  .lb-tool-btn {
+    border: none;
+    background: transparent;
+    color: #fff;
+    height: 30px;
+    min-width: 30px;
+    padding: 0 8px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .lb-tool-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.14);
+  }
+  .lb-tool-btn:disabled {
+    opacity: 0.35;
+  }
+  .lb-zoom-readout {
+    font-size: 11.5px;
+    min-width: 44px;
+    border-left: 1px solid rgba(255, 255, 255, 0.14);
+    border-right: 1px solid rgba(255, 255, 255, 0.14);
+  }
+  .lb-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.26);
+    background: rgba(255, 255, 255, 0.1);
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .lb-pill-btn:hover {
+    background: rgba(255, 255, 255, 0.2);
+  }
   .lb-close {
-    width: 34px;
-    height: 34px;
+    width: 32px;
+    height: 32px;
     border-radius: 50%;
     border: 1px solid rgba(255, 255, 255, 0.25);
     background: rgba(255, 255, 255, 0.1);
@@ -1189,19 +1399,73 @@
     display: grid;
     place-items: center;
   }
+  .lb-close:hover {
+    background: rgba(255, 255, 255, 0.22);
+  }
   .lightbox-stage {
     flex: 1;
     min-height: 0;
-    display: grid;
-    place-items: center;
-    padding: 12px 16px max(18px, env(safe-area-inset-bottom));
+    min-width: 0;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    padding: 16px 56px max(18px, env(safe-area-inset-bottom));
     position: relative;
+  }
+  .lightbox-stage.zoomed {
+    overflow: auto;
+    align-items: flex-start;
+    justify-content: flex-start;
+    padding: 16px;
   }
   .lightbox-stage img {
     max-width: 100%;
     max-height: 100%;
+    width: auto;
+    height: auto;
     object-fit: contain;
-    border-radius: 8px;
+    border-radius: 6px;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+    cursor: zoom-in;
+    user-select: none;
+  }
+  .lightbox-stage img.zoomed {
+    cursor: zoom-out;
+    margin: auto;
+  }
+  .lb-nav {
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    background: rgba(16, 18, 24, 0.72);
+    color: #fff;
+    display: grid;
+    place-items: center;
+    z-index: 2;
+  }
+  .lb-nav:hover {
+    background: rgba(255, 255, 255, 0.2);
+  }
+  .lb-nav.prev {
+    left: 12px;
+  }
+  .lb-nav.next {
+    right: 12px;
+    transform: translateY(-50%) rotate(180deg);
+  }
+  @media (max-width: 759px) {
+    .lightbox-stage {
+      padding: 10px 10px max(14px, env(safe-area-inset-bottom));
+    }
+    .lb-nav {
+      display: none;
+    }
   }
   .lb-empty {
     color: rgba(255, 255, 255, 0.75);
@@ -1238,10 +1502,19 @@
 
   @media (max-width: 759px) {
     .bubble {
-      max-width: 88%;
+      max-width: 90%;
+      padding: 8px 10px 6px;
     }
     .timeline {
-      padding: 12px 10px;
+      padding: 10px 10px;
+    }
+    .file-card {
+      padding: 7px 8px;
+      gap: 7px;
+    }
+    .file-actions .chip-btn {
+      flex: 1;
+      padding: 6px 10px;
     }
   }
 </style>
