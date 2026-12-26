@@ -19,10 +19,12 @@ import type {
   MessageSnippet,
   OtaSidecarMetadata,
   PairResult,
+  PeerAutoAcceptPolicy,
   PeerChatSummary,
   PeerDiagnostics,
   PeerRecord,
   PendingUpdateOffer,
+  ReclaimSpaceResult,
   SharedItem,
   StorageSettings,
   StorageStats,
@@ -86,8 +88,25 @@ const tauriApi = {
   getAutoAcceptPolicy: () => invoke<AutoAcceptPolicy>("get_auto_accept_policy"),
   setAutoAcceptPolicy: (policy: AutoAcceptPolicy) =>
     invoke<AutoAcceptPolicy>("set_auto_accept_policy", { policy }),
+  getPeerAutoAcceptPolicy: (peerId: string) =>
+    invoke<PeerAutoAcceptPolicy>("get_peer_auto_accept_policy", { peerId }),
+  setPeerAutoAcceptPolicy: (peerId: string, policy: PeerAutoAcceptPolicy) =>
+    invoke<PeerAutoAcceptPolicy>("set_peer_auto_accept_policy", { peerId, policy }),
+  sendFolder: (
+    peerId: string,
+    folderPath: string,
+    caption = "",
+    replyToId?: string | null,
+  ) =>
+    invoke<MessageRecord>("send_folder", {
+      peerId,
+      folderPath,
+      caption,
+      replyToId: replyToId ?? null,
+    }),
   getStorageStats: () => invoke<StorageStats>("get_storage_stats"),
   clearPreviewCache: () => invoke<number>("clear_preview_cache"),
+  reclaimSpace: () => invoke<ReclaimSpaceResult>("reclaim_space"),
   getPeerSummaries: () => invoke<PeerChatSummary[]>("get_peer_summaries"),
   stagePastedImage: (bytes: number[], mimeType: string) =>
     invoke<string>("stage_pasted_image", { bytes, mimeType }),
@@ -139,6 +158,8 @@ const tauriApi = {
     listen<InboxEvent>("inbox-event", (ev) => cb(ev.payload)),
   onStorageWarning: (cb: (msg: string) => void): Promise<UnlistenFn> =>
     listen<string>("storage-warning", (ev) => cb(ev.payload)),
+  onCliOpenFiles: (cb: (paths: string[]) => void): Promise<UnlistenFn> =>
+    listen<string[]>("cli-open-files", (ev) => cb(ev.payload)),
 
   getStorageSettings: () => invoke<StorageSettings>("get_storage_settings"),
   setDownloadDir: (path: string) => invoke<StorageSettings>("set_download_dir", { path }),

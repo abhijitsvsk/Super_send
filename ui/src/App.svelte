@@ -14,6 +14,7 @@
   import ToastHost from "./components/ToastHost.svelte";
   import Icon from "./components/Icon.svelte";
   import { store } from "./lib/store.svelte";
+  import { api } from "./lib/api";
   import runnerDark from "./assets/runner-dark.png";
   import runnerLight from "./assets/runner-light.png";
 
@@ -39,7 +40,18 @@
     void store.init();
 
     let unlistenDrop: (() => void) | null = null;
+    let unlistenCli: (() => void) | null = null;
     try {
+      void api
+        .onCliOpenFiles((paths) => {
+          if (paths && paths.length > 0 && store.ready && store.activePeer) {
+            store.stageFiles(paths);
+          }
+        })
+        .then((fn) => {
+          unlistenCli = fn;
+        })
+        .catch(() => {});
       void getCurrentWebview()
         .onDragDropEvent((event) => {
           if (event.payload.type === "over" || event.payload.type === "enter") {
@@ -66,6 +78,7 @@
 
     return () => {
       if (unlistenDrop) unlistenDrop();
+      if (unlistenCli) unlistenCli();
       store.destroy();
     };
   });

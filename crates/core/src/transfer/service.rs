@@ -222,6 +222,48 @@ fn parse_auto_accept_policy(policy: &str) -> (bool, Option<u64>) {
     }
 }
 
+/// Best-effort video poster thumbnail via system `ffmpeg` when available on desktop.
+/// Returns `None` gracefully when `ffmpeg` is not installed (zero bundled bloat).
+fn generate_video_thumbnail(video_path: &Path, tmp_dir: &Path) -> Option<Vec<u8>> {
+    if cfg!(target_os = "android") {
+        return None;
+    }
+    let _ = fs::create_dir_all(tmp_dir);
+    let out_jpg = tmp_dir.join(format!("vthumb-{}.jpg", Ulid::new()));
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-y", "-ss", "00:00:01", "-i"])
+        .arg(video_path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=320:-2",
+            "-q:v",
+            "6",
+        ])
+        .arg(&out_jpg)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let ok = cmd.status().ok()?.success();
+    let res = if ok {
+        let bytes = fs::read(&out_jpg).ok()?;
+        if bytes.len() <= MAX_THUMB_OUTPUT_BYTES && bytes.starts_with(&[0xFF, 0xD8]) {
+            Some(bytes)
+        } else {
+            generate_image_thumbnail(&out_jpg, "image/jpeg")
+        }
+    } else {
+        None
+    };
+    let _ = fs::remove_file(&out_jpg);
+    res
+}
+
 fn generate_image_thumbnail(path: &Path, mime_type: &str) -> Option<Vec<u8>> {
     if !mime_type.starts_with("image/") {
         return None;
@@ -1007,6 +1049,65 @@ impl InboxService {
         Ok(normalized)
     }
 
+    /// Reads the per-device auto-download override (`"inherit"` | `"off"` | `"10mb"` | `"50mb"` | `"always"`).
+    pub async fn get_peer_auto_accept_policy(&self, peer_id: &str) -> Result<String> {
+        let key = format!("peer_auto_accept:{peer_id}");
+        let raw = self.inner.db.get_setting(&key).await?;
+        Ok(match raw.as_deref() {
+            Some("off") | Some("10mb") | Some("50mb") | Some("always") => raw.unwrap(),
+            _ => "inherit".to_string(),
+        })
+    }
+
+    /// Sets or clears a per-device auto-download policy override (`"inherit"` clears the override).
+    pub async fn set_peer_auto_accept_policy(
+        &self,
+        peer_id: &str,
+        policy: &str,
+    ) -> Result<String> {
+        let key = format!("peer_auto_accept:{peer_id}");
+        match policy {
+            "inherit" => {
+                self.inner.db.delete_setting(&key).await?;
+                Ok("inherit".to_string())
+            }
+            "off" | "10mb" | "50mb" | "always" => {
+                self.inner.db.set_setting(&key, policy).await?;
+                Ok(policy.to_string())
+            }
+            _ => Err(InboxError::InvalidPath(format!(
+                "invalid per-peer auto-download policy: {policy}"
+            ))),
+        }
+    }
+
+    /// Triggers cleanup of expired temp previews and schedules an `iroh-blobs` GC sweep,
+    /// returning `(before_stats, after_stats)`.
+    pub async fn reclaim_space(&self) -> Result<(StorageStats, StorageStats)> {
+        let before = self.storage_stats();
+        prune_dir_older_than(
+            &self.inner.config.preview_cache_dir(),
+            Duration::from_secs(PREVIEW_MAX_AGE_SECS),
+        );
+        prune_dir_older_than(
+            &self.inner.config.data_dir.join("pasted_tmp"),
+            Duration::from_secs(PREVIEW_MAX_AGE_SECS),
+        );
+        self.inner.gc_dirty.store(true, Ordering::SeqCst);
+        let wait_secs = self.inner.config.gc_interval_secs.clamp(1, 2);
+        let start_tick = self.inner.gc_tick.load(Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        while Instant::now() < deadline {
+            if self.inner.gc_tick.load(Ordering::SeqCst) > start_tick {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        let after = self.storage_stats();
+        Ok((before, after))
+    }
+
     pub fn storage_stats(&self) -> StorageStats {
         StorageStats {
             blobs_bytes: dir_size_recursive(&self.inner.config.blob_store_dir()),
@@ -1447,6 +1548,31 @@ impl InboxService {
             .await
     }
 
+    /// Bundles a local folder into a zero-compression ZIP32 `STORE` archive and sends it as a
+    /// normal file message (cleaning up the temporary ZIP once imported into `FsStore`).
+    pub async fn send_folder_message_with_reply(
+        &self,
+        peer_id: &str,
+        folder_path: &Path,
+        caption: impl Into<String>,
+        reply_to_id: Option<String>,
+    ) -> Result<MessageRecord> {
+        let folder = folder_path.to_path_buf();
+        let tmp_dir = self.inner.config.data_dir.join("pasted_tmp");
+        let (zip_path, _zip_name) = tokio::task::spawn_blocking(move || {
+            crate::security::folder_zip::zip_folder_to_temp(&folder, &tmp_dir)
+        })
+        .await
+        .map_err(|e| InboxError::Transfer(format!("folder zip task failed: {e}")))??;
+        let res = self
+            .send_file_message_inner_with_reply(peer_id, &zip_path, caption, true, reply_to_id)
+            .await;
+        if res.is_err() {
+            let _ = fs::remove_file(&zip_path);
+        }
+        res
+    }
+
     /// Sends a local file message optionally quoting `reply_to_id`.
     pub async fn send_file_message_with_reply(
         &self,
@@ -1552,6 +1678,13 @@ impl InboxService {
             let p_clone = abs_path.to_path_buf();
             let m_clone = mime_type.clone();
             tokio::task::spawn_blocking(move || generate_image_thumbnail(&p_clone, &m_clone))
+                .await
+                .ok()
+                .flatten()
+        } else if mime_type.starts_with("video/") && !cfg!(target_os = "android") {
+            let p_clone = abs_path.to_path_buf();
+            let tmp_dir = self.inner.config.data_dir.join("pasted_tmp");
+            tokio::task::spawn_blocking(move || generate_video_thumbnail(&p_clone, &tmp_dir))
                 .await
                 .ok()
                 .flatten()
@@ -2739,12 +2872,24 @@ impl ProtocolHandler for SyncProtocolHandler {
                     });
                 }
 
-                // Trigger live auto-download only when policy allows (default is "off" — manual WhatsApp-style download).
-                let policy = self
-                    .auto_accept_policy
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                // Trigger live auto-download only when policy allows (per-peer override wins over global; default is "off").
+                let peer_policy_key = format!("peer_auto_accept:{peer_str}");
+                let peer_override = self
+                    .db
+                    .get_setting(&peer_policy_key)
+                    .await
+                    .ok()
+                    .flatten();
+                let policy = match peer_override.as_deref() {
+                    Some("off") | Some("10mb") | Some("50mb") | Some("always") => {
+                        peer_override.unwrap()
+                    }
+                    _ => self
+                        .auto_accept_policy
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
+                };
                 let (auto_enabled, max_bytes) = parse_auto_accept_policy(&policy);
                 if inserted && auto_enabled {
                     for att in atts {
@@ -5195,6 +5340,56 @@ mod tests {
                 .unwrap(),
             None
         );
+
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn per_peer_auto_accept_and_folder_send_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "g3-a", false),
+            &tmp.path().join("g3-a.key"),
+        )
+        .await
+        .unwrap();
+        let b = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "g3-b", false),
+            &tmp.path().join("g3-b.key"),
+        )
+        .await
+        .unwrap();
+        let b_id = b.node_id().to_string();
+        let a_id = a.node_id().to_string();
+
+        // Default is inherit -> falls back to global "off".
+        assert_eq!(b.get_peer_auto_accept_policy(&a_id).await.unwrap(), "inherit");
+        assert_eq!(b.set_peer_auto_accept_policy(&a_id, "10mb").await.unwrap(), "10mb");
+        assert_eq!(b.get_peer_auto_accept_policy(&a_id).await.unwrap(), "10mb");
+        assert!(b.set_peer_auto_accept_policy(&a_id, "invalid").await.is_err());
+
+        // Pair A and B.
+        let (_, ticket) = b.create_pairing_ticket().unwrap();
+        let _ = a.pair_with_ticket(&ticket).await.unwrap();
+
+        // Folder send creates a valid zip, imports with Copy, cleans up temp zip, and delivers.
+        let folder = tmp.path().join("trip_notes");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("plan.txt"), b"pack charger").unwrap();
+        let msg = a
+            .send_folder_message_with_reply(&b_id, &folder, "folder test", None)
+            .await
+            .unwrap();
+        assert!(msg.attachments[0].file_name.ends_with("trip_notes.zip"));
+        assert!(msg.attachments[0].local_path.is_none(), "temp zip path must be cleared");
+
+        // Reclaim space API runs cleanly without error.
+        let (_before, _after) = a.reclaim_space().await.unwrap();
+
+        // Clear per-peer override back to inherit.
+        assert_eq!(b.set_peer_auto_accept_policy(&a_id, "inherit").await.unwrap(), "inherit");
+        assert_eq!(b.get_peer_auto_accept_policy(&a_id).await.unwrap(), "inherit");
 
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();

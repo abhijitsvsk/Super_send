@@ -351,11 +351,23 @@ export const mockApi = {
   cancelTransfer: async () => true,
   getAutoAcceptPolicy: async () => "off" as const,
   setAutoAcceptPolicy: async (policy: "off" | "10mb" | "50mb" | "always") => policy,
+  getPeerAutoAcceptPolicy: async () => "inherit" as const,
+  setPeerAutoAcceptPolicy: async (
+    _peerId: string,
+    policy: "inherit" | "off" | "10mb" | "50mb" | "always",
+  ) => policy,
+  sendFolder: async (peerId: string, folderPath: string, caption = "", replyToId?: string | null) =>
+    mockApi.sendFile(peerId, `${folderPath}.zip`, caption, replyToId),
   getStorageStats: async () => ({
     blobs_bytes: 24_117_248,
     preview_cache_bytes: 3_145_728,
   }),
   clearPreviewCache: async () => 3_145_728,
+  reclaimSpace: async () => ({
+    before: { blobs_bytes: 24_117_248, preview_cache_bytes: 3_145_728 },
+    after: { blobs_bytes: 20_971_520, preview_cache_bytes: 0 },
+    reclaimed_bytes: 6_291_456,
+  }),
   getPeerSummaries: async () => [],
   stagePastedImage: async () => "C:/Temp/paste-preview.png",
   readClipboardFiles: async () => [] as string[],
@@ -414,6 +426,7 @@ export const mockApi = {
     };
   },
   onStorageWarning: async () => () => {},
+  onCliOpenFiles: async () => () => {},
   getStorageSettings: async () => ({
     download_dir: "C:/Downloads/SuperSend",
     default_download_dir: "C:/Downloads/SuperSend",

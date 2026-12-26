@@ -202,6 +202,13 @@ export interface ExportChatResult {
 }
 
 export type AutoAcceptPolicy = "off" | "10mb" | "50mb" | "always";
+export type PeerAutoAcceptPolicy = "inherit" | AutoAcceptPolicy;
+
+export interface ReclaimSpaceResult {
+  before: StorageStats;
+  after: StorageStats;
+  reclaimed_bytes: number;
+}
 
 export interface StorageStats {
   blobs_bytes: number;

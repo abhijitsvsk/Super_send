@@ -59,10 +59,18 @@ pub async fn bind_local_only_endpoint(
             .address_lookup(memory_lookup.clone())
             .transport_config(build_transport_config(mode));
         if port != 0 {
-            let addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port);
+            let v4 = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port);
             builder = builder
-                .bind_addr(std::net::SocketAddr::V4(addr))
+                .bind_addr(std::net::SocketAddr::V4(v4))
                 .map_err(|e| InboxError::Network(format!("invalid listen port {port}: {e}")))?;
+            // Optionally bind IPv6 unspecified socket for link-local IPv6 LAN peers.
+            let v6 = std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, port, 0, 0);
+            builder = builder
+                .bind_addr_with_opts(
+                    std::net::SocketAddr::V6(v6),
+                    iroh::endpoint::BindOpts::default().set_is_required(false),
+                )
+                .map_err(|e| InboxError::Network(format!("invalid IPv6 listen port {port}: {e}")))?;
         }
         Ok(builder)
     };

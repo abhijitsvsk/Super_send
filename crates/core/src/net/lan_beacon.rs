@@ -88,11 +88,12 @@ pub fn verify_beacon(
     Some((remote_id, SocketAddr::new(src_ip, packet.port)))
 }
 
-/// Computes local-only IPv4 broadcast targets (`255.255.255.255` + each `/24` directed broadcast)
-/// for the supplied `target_port`.
-pub fn broadcast_targets(
+/// Computes local-only IPv4 broadcast targets (`255.255.255.255` + subnet-accurate directed
+/// broadcasts derived from `(ip, netmask)` pairs, falling back to `/24` when no mask matches).
+pub fn broadcast_targets_with_masks(
     local_addrs: &[SocketAddr],
     gateways: &[IpAddr],
+    ip_masks: &[(Ipv4Addr, Ipv4Addr)],
     target_port: u16,
 ) -> Vec<SocketAddr> {
     let mut targets = BTreeSet::new();
@@ -107,15 +108,117 @@ pub fn broadcast_targets(
     {
         if let IpAddr::V4(v4) = ip {
             if v4.is_private() {
-                let [a, b, c, _] = v4.octets();
-                targets.insert(SocketAddr::V4(SocketAddrV4::new(
-                    Ipv4Addr::new(a, b, c, 255),
-                    target_port,
-                )));
+                let mask = ip_masks
+                    .iter()
+                    .find(|(addr, _)| *addr == v4)
+                    .map(|(_, m)| *m)
+                    .unwrap_or(Ipv4Addr::new(255, 255, 255, 0));
+                let bcast = Ipv4Addr::from(u32::from(v4) | !u32::from(mask));
+                targets.insert(SocketAddr::V4(SocketAddrV4::new(bcast, target_port)));
             }
         }
     }
     targets.into_iter().collect()
+}
+
+/// Queries the OS for `(IPv4 address, subnet mask)` pairs so directed LAN broadcasts match
+/// `/16`, `/22`, `/23`, `/24`, `/28`, etc. accurately instead of assuming `/24`.
+#[cfg(unix)]
+pub fn local_ipv4_masks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
+            return out;
+        }
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() && !ifa.ifa_netmask.is_null() {
+                let fam = (*ifa.ifa_addr).sa_family as i32;
+                let mfam = (*ifa.ifa_netmask).sa_family as i32;
+                if fam == libc::AF_INET && mfam == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let msin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    let mask = Ipv4Addr::from(u32::from_be(msin.sin_addr.s_addr));
+                    if ip.is_private() && u32::from(mask) != 0 {
+                        out.push((ip, mask));
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+pub fn local_ipv4_masks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibIpAddrRow {
+        dw_addr: u32,
+        dw_index: u32,
+        dw_mask: u32,
+        dw_bcast_addr: u32,
+        dw_reasm_size: u32,
+        unused1: u16,
+        w_type: u16,
+    }
+    extern "system" {
+        fn GetIpAddrTable(
+            p_ip_addr_table: *mut u8,
+            pdw_size: *mut u32,
+            b_order: i32,
+        ) -> u32;
+    }
+    let mut size: u32 = 0;
+    let mut out = Vec::new();
+    unsafe {
+        let _ = GetIpAddrTable(std::ptr::null_mut(), &mut size, 0);
+        if size < 4 {
+            return out;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetIpAddrTable(buf.as_mut_ptr(), &mut size, 0) != 0 {
+            return out;
+        }
+        let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let row_size = std::mem::size_of::<MibIpAddrRow>();
+        let mut off = 4usize;
+        for _ in 0..count {
+            if off + row_size > buf.len() {
+                break;
+            }
+            let row: MibIpAddrRow =
+                std::ptr::read_unaligned(buf[off..off + row_size].as_ptr() as *const MibIpAddrRow);
+            let ip = Ipv4Addr::from(u32::from_be(row.dw_addr));
+            let mask = Ipv4Addr::from(u32::from_be(row.dw_mask));
+            if ip.is_private() && u32::from(mask) != 0 {
+                out.push((ip, mask));
+            }
+            off += row_size;
+        }
+    }
+    out
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
+pub fn local_ipv4_masks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    Vec::new()
+}
+
+/// Computes local-only IPv4 broadcast targets (`255.255.255.255` + subnet-accurate directed
+/// broadcasts using OS interface masks, falling back to `/24`).
+pub fn broadcast_targets(
+    local_addrs: &[SocketAddr],
+    gateways: &[IpAddr],
+    target_port: u16,
+) -> Vec<SocketAddr> {
+    let masks = local_ipv4_masks();
+    broadcast_targets_with_masks(local_addrs, gateways, &masks, target_port)
 }
 
 pub fn now_unix_secs() -> i64 {
@@ -213,15 +316,32 @@ mod tests {
         let tampered = serde_json::to_vec(&pkt).unwrap();
         assert!(verify_beacon(&tampered, src_ip, now, &receiver_id).is_none());
 
-        // Directed /24 broadcast targets computed properly.
-        let targets = broadcast_targets(
+        // Directed /24 fallback broadcast targets computed properly.
+        let targets = broadcast_targets_with_masks(
             &[SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 21)), 42424)],
             &[IpAddr::V4(Ipv4Addr::new(10, 20, 215, 1))],
+            &[],
             DEFAULT_BEACON_PORT,
         );
         assert!(targets.contains(&"255.255.255.255:42425".parse().unwrap()));
         assert!(targets.contains(&"192.168.1.255:42425".parse().unwrap()));
         assert!(targets.contains(&"10.20.215.255:42425".parse().unwrap()));
+
+        // Subnet-accurate masks (/22 and /16 and /28).
+        let masked = broadcast_targets_with_masks(
+            &[
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 5, 20)), 42424),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 4, 2, 17)), 42424),
+            ],
+            &[],
+            &[
+                (Ipv4Addr::new(192, 168, 5, 20), Ipv4Addr::new(255, 255, 252, 0)), // /22 -> 192.168.7.255
+                (Ipv4Addr::new(10, 4, 2, 17), Ipv4Addr::new(255, 255, 255, 240)),  // /28 -> 10.4.2.31
+            ],
+            DEFAULT_BEACON_PORT,
+        );
+        assert!(masked.contains(&"192.168.7.255:42425".parse().unwrap()));
+        assert!(masked.contains(&"10.4.2.31:42425".parse().unwrap()));
     }
 
     #[tokio::test]

@@ -723,20 +723,25 @@ class AppStore {
     paths: string[],
     caption = "",
     replyToId: string | null = null,
+    targetPeerIds?: string[],
   ): Promise<{ sentCount: number; failedPaths: string[] }> {
-    if (!this.activePeerId) {
+    const targets =
+      targetPeerIds && targetPeerIds.length > 0
+        ? targetPeerIds
+        : this.activePeerId
+          ? [this.activePeerId]
+          : [];
+    if (targets.length === 0) {
       this.toast("Pair a device first to send files.", "error");
       this.pairingOpen = true;
       return { sentCount: 0, failedPaths: [...paths] };
     }
     let sentCount = 0;
     const failedPaths: string[] = [];
-    let currentCaption = caption;
-    let currentReplyId = replyToId;
     for (const rawPath of paths) {
-      try {
-        let localPath = rawPath;
-        if (this.isAndroid && rawPath.startsWith("content://")) {
+      let localPath = rawPath;
+      if (this.isAndroid && rawPath.startsWith("content://")) {
+        try {
           const staged = await api.stageContentUri(rawPath);
           if (!staged.path) {
             this.toast("Could not read selected file", "error");
@@ -744,27 +749,61 @@ class AppStore {
             continue;
           }
           localPath = staged.path;
+        } catch (e) {
+          failedPaths.push(rawPath);
+          this.toast(`File send failed: ${String(e)}`, "error");
+          continue;
         }
-        const sent = await api.sendFile(
-          this.activePeerId,
-          localPath,
-          currentCaption,
-          currentReplyId,
-        );
-        currentCaption = "";
-        currentReplyId = null;
-        sentCount += 1;
-        await this.loadMessages("append");
-        void this.refreshSummaries();
-        if (sent.delivery_state === "queued" && !this.onlineMap[this.activePeerId]) {
-          this.toast("Queued — will send automatically when device reconnects", "info", 2800);
-        }
-      } catch (e) {
-        failedPaths.push(rawPath);
-        this.toast(`File send failed: ${String(e)}`, "error");
       }
+      let anyFailedForPath = false;
+      for (const peerId of targets) {
+        try {
+          const sent = await api.sendFile(
+            peerId,
+            localPath,
+            caption,
+            peerId === this.activePeerId ? replyToId : null,
+          );
+          sentCount += 1;
+          if (peerId === this.activePeerId) {
+            await this.loadMessages("append");
+          }
+          void this.refreshSummaries();
+          if (sent.delivery_state === "queued" && !this.onlineMap[peerId]) {
+            this.toast("Queued — will send automatically when device reconnects", "info", 2800);
+          }
+        } catch (e) {
+          anyFailedForPath = true;
+          this.toast(`File send failed: ${String(e)}`, "error");
+        }
+      }
+      caption = "";
+      replyToId = null;
+      if (anyFailedForPath) failedPaths.push(rawPath);
     }
     return { sentCount, failedPaths };
+  }
+
+  async sendFolderPath(folderPath: string, caption = "", replyToId: string | null = null): Promise<boolean> {
+    if (!this.activePeerId) {
+      this.toast("Pair a device first to send folders.", "error");
+      this.pairingOpen = true;
+      return false;
+    }
+    try {
+      const sent = await api.sendFolder(this.activePeerId, folderPath, caption, replyToId);
+      await this.loadMessages("append");
+      void this.refreshSummaries();
+      if (sent.delivery_state === "queued" && !this.onlineMap[this.activePeerId]) {
+        this.toast("Folder queued — will send when device reconnects", "info", 2800);
+      } else {
+        this.toast(`Sending folder as ${sent.attachments[0]?.file_name ?? "archive.zip"}`, "success", 2200);
+      }
+      return true;
+    } catch (e) {
+      this.toast(`Folder send failed: ${String(e)}`, "error", 3500);
+      return false;
+    }
   }
 
   async deleteMessage(messageId: string) {

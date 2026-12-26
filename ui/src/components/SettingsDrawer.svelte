@@ -11,6 +11,7 @@
   let pickingFolder = $state(false);
   let tempCacheBytes = $state(0);
   let clearingCache = $state(false);
+  let reclaimingSpace = $state(false);
   let bgListenEnabled = $state(false);
   let togglingBgListen = $state(false);
   let togglingChargingSync = $state(false);
@@ -116,6 +117,28 @@
       store.toast(`Clear failed: ${String(e)}`, "error");
     } finally {
       clearingCache = false;
+    }
+  }
+
+  async function reclaimSpaceNow() {
+    reclaimingSpace = true;
+    try {
+      const res = await api.reclaimSpace();
+      store.storageStats = res.after;
+      if (store.isAndroid) {
+        tempCacheBytes = await api.getTempCacheSize().catch(() => tempCacheBytes);
+      }
+      store.toast(
+        res.reclaimed_bytes > 0
+          ? `Reclaimed ${formatBytes(res.reclaimed_bytes)}`
+          : "Storage is already tidy",
+        "success",
+        2400,
+      );
+    } catch (e) {
+      store.toast(`Cleanup failed: ${String(e)}`, "error");
+    } finally {
+      reclaimingSpace = false;
     }
   }
 
@@ -370,11 +393,16 @@
             <p class="muted tabular">
               App data store: {formatBytes(store.storageStats.blobs_bytes)} · Temp previews: {formatBytes(store.storageStats.preview_cache_bytes)} (auto-cleaned after 24h){#if store.isAndroid} · Staging/updates: {formatBytes(tempCacheBytes)}{/if}
             </p>
-            {#if !store.isAndroid}
-              <button type="button" class="btn-secondary full-btn" disabled={clearingCache} onclick={clearCache}>
-                {clearingCache ? "Clearing…" : `Clear Preview Cache (${formatBytes(store.storageStats.preview_cache_bytes)})`}
+            <div class="field-row">
+              {#if !store.isAndroid}
+                <button type="button" class="btn-secondary" disabled={clearingCache} onclick={clearCache}>
+                  {clearingCache ? "Clearing…" : `Clear Previews (${formatBytes(store.storageStats.preview_cache_bytes)})`}
+                </button>
+              {/if}
+              <button type="button" class="btn-secondary" disabled={reclaimingSpace} onclick={() => void reclaimSpaceNow()}>
+                {reclaimingSpace ? "Cleaning…" : "Reclaim Space"}
               </button>
-            {/if}
+            </div>
           </div>
         </section>
 

@@ -6,6 +6,62 @@
   let text = $state("");
   let sending = $state(false);
   let textarea = $state<HTMLTextAreaElement | null>(null);
+  let extraTargetIds = $state<string[]>([]);
+
+  $effect(() => {
+    const valid = new Set(store.peers.map((p) => p.node_id));
+    extraTargetIds = extraTargetIds.filter((id) => valid.has(id) && id !== store.activePeerId);
+  });
+
+  function toggleExtraTarget(peerId: string) {
+    if (extraTargetIds.includes(peerId)) {
+      extraTargetIds = extraTargetIds.filter((id) => id !== peerId);
+    } else {
+      extraTargetIds = [...extraTargetIds, peerId];
+    }
+  }
+
+  async function sendClipboardNow() {
+    if (!store.activePeerId || sending) return;
+    sending = true;
+    try {
+      const files = await api.readClipboardFiles().catch(() => []);
+      if (files.length > 0) {
+        store.stageFiles(files);
+        store.toast("Clipboard file staged — click Send to deliver", "info", 2200);
+        textarea?.focus();
+        return;
+      }
+      const clip = (await api.pasteText().catch(() => "")).trim();
+      if (!clip) {
+        store.toast("Clipboard is empty", "info", 1800);
+        return;
+      }
+      const ok = await store.sendText(clip);
+      if (ok) {
+        store.toast("Clipboard sent", "success", 1800);
+      }
+    } finally {
+      sending = false;
+    }
+  }
+
+  async function attachFolder() {
+    if (store.isAndroid) return;
+    try {
+      const dir = await api.pickFolder();
+      if (!dir) return;
+      sending = true;
+      await store.sendFolderPath(dir, text.trim(), store.replyTo?.id ?? null);
+      text = "";
+      store.replyTo = null;
+      if (textarea) textarea.style.height = "auto";
+    } catch (e) {
+      store.toast(`Folder send failed: ${String(e)}`, "error");
+    } finally {
+      sending = false;
+    }
+  }
 
   function autoSize() {
     if (!textarea) return;
@@ -21,7 +77,11 @@
     const replyId = store.replyTo?.id ?? null;
     if (staged.length > 0) {
       const paths = staged.map((f) => f.path);
-      const { sentCount, failedPaths } = await store.sendFilePaths(paths, body, replyId);
+      const targets =
+        store.activePeerId && extraTargetIds.length > 0
+          ? [store.activePeerId, ...extraTargetIds]
+          : undefined;
+      const { sentCount, failedPaths } = await store.sendFilePaths(paths, body, replyId, targets);
       const failedSet = new Set(failedPaths);
       for (const item of staged) {
         if (!failedSet.has(item.path)) {
@@ -30,6 +90,7 @@
       }
       if (sentCount > 0) {
         text = "";
+        extraTargetIds = [];
         store.replyTo = null;
         if (textarea) textarea.style.height = "auto";
       }
@@ -192,6 +253,21 @@
           </div>
         {/each}
       </div>
+      {#if store.peers.length > 1 && store.activePeerId}
+        <div class="multi-target-row" aria-label="Also send to">
+          <span class="mt-label">Also send to:</span>
+          {#each store.peers.filter((p) => p.node_id !== store.activePeerId) as other (other.node_id)}
+            <button
+              type="button"
+              class="mt-chip"
+              class:selected={extraTargetIds.includes(other.node_id)}
+              onclick={() => toggleExtraTarget(other.node_id)}
+            >
+              {extraTargetIds.includes(other.node_id) ? "✓ " : "+ "}{other.display_name}
+            </button>
+          {/each}
+        </div>
+      {/if}
     </div>
   {/if}
 
@@ -229,6 +305,29 @@
       aria-label="Attach files"
     >
       <Icon name="paperclip" size={19} />
+    </button>
+
+    {#if !store.isAndroid}
+      <button
+        type="button"
+        class="icon-btn attach"
+        onclick={attachFolder}
+        title="Send folder as ZIP"
+        aria-label="Send folder"
+      >
+        <Icon name="folder" size={17} />
+      </button>
+    {/if}
+
+    <button
+      type="button"
+      class="icon-btn attach"
+      onclick={() => void sendClipboardNow()}
+      title="Send clipboard"
+      aria-label="Send clipboard"
+      disabled={sending}
+    >
+      <Icon name="copy" size={16} />
     </button>
 
     <textarea
@@ -353,6 +452,35 @@
     object-fit: cover;
     border: 1px solid var(--border-strong);
     flex-shrink: 0;
+  }
+
+  .multi-target-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--border);
+  }
+  .mt-label {
+    font-size: 11px;
+    color: var(--ink-muted);
+    font-weight: 600;
+  }
+  .mt-chip {
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface);
+    color: var(--ink-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 9px;
+    border-radius: var(--radius-pill);
+  }
+  .mt-chip.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
   }
 
   .reply-bar {

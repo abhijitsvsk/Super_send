@@ -660,6 +660,97 @@ async fn stage_pasted_image(
 }
 
 #[tauri::command]
+async fn send_folder(
+    state: State<'_, AppState>,
+    peer_id: String,
+    folder_path: String,
+    caption: String,
+    reply_to_id: Option<String>,
+) -> Result<MessageRecord, String> {
+    let svc = require_service(&state).await?;
+    svc.send_folder_message_with_reply(&peer_id, &PathBuf::from(folder_path), caption, reply_to_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_peer_auto_accept_policy(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<String, String> {
+    let svc = require_service(&state).await?;
+    svc.get_peer_auto_accept_policy(&peer_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_peer_auto_accept_policy(
+    state: State<'_, AppState>,
+    peer_id: String,
+    policy: String,
+) -> Result<String, String> {
+    let svc = require_service(&state).await?;
+    svc.set_peer_auto_accept_policy(&peer_id, &policy)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ReclaimSpaceResult {
+    before: local_inbox_core::transfer::service::StorageStats,
+    after: local_inbox_core::transfer::service::StorageStats,
+    reclaimed_bytes: u64,
+}
+
+#[tauri::command]
+async fn reclaim_space(state: State<'_, AppState>) -> Result<ReclaimSpaceResult, String> {
+    let svc = require_service(&state).await?;
+    let (before, after) = svc.reclaim_space().await.map_err(|e| e.to_string())?;
+    let before_total = before.blobs_bytes.saturating_add(before.preview_cache_bytes);
+    let after_total = after.blobs_bytes.saturating_add(after.preview_cache_bytes);
+    Ok(ReclaimSpaceResult {
+        before,
+        after,
+        reclaimed_bytes: before_total.saturating_sub(after_total),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_file_uri_list(raw: &str) -> Vec<String> {
+    fn percent_decode(s: &str) -> String {
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(h), Some(l)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).to_string()
+    }
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.strip_prefix("file://"))
+        .map(|p| {
+            let p = p.strip_prefix("localhost").unwrap_or(p);
+            percent_decode(p)
+        })
+        .filter(|p| Path::new(p).is_file())
+        .collect()
+}
+
+#[tauri::command]
 async fn read_clipboard_files() -> Result<Vec<String>, String> {
     #[cfg(target_os = "windows")]
     {
@@ -674,7 +765,38 @@ async fn read_clipboard_files() -> Result<Vec<String>, String> {
         .map_err(|e| e.to_string())?;
         return Ok(paths);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let paths = tokio::task::spawn_blocking(|| {
+            // Try Wayland (`wl-paste`) first, then X11 (`xclip`).
+            let wayland = std::process::Command::new("wl-paste")
+                .args(["--no-newline", "--type", "text/uri-list"])
+                .output();
+            if let Ok(out) = wayland {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    let parsed = parse_file_uri_list(&s);
+                    if !parsed.is_empty() {
+                        return parsed;
+                    }
+                }
+            }
+            let x11 = std::process::Command::new("xclip")
+                .args(["-selection", "clipboard", "-o", "-t", "text/uri-list"])
+                .output();
+            if let Ok(out) = x11 {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    return parse_file_uri_list(&s);
+                }
+            }
+            vec![]
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        return Ok(paths);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         Ok(vec![])
     }
@@ -1432,11 +1554,19 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(not(target_os = "android"))]
     let builder = builder
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();
                 let _ = win.show();
                 let _ = win.set_focus();
+            }
+            let file_args: Vec<String> = args
+                .into_iter()
+                .skip(1)
+                .filter(|a| !a.starts_with('-') && Path::new(a).exists())
+                .collect();
+            if !file_args.is_empty() {
+                let _ = app.emit("cli-open-files", file_args);
             }
         }))
         .plugin(tauri_plugin_autostart::init(
@@ -2122,6 +2252,7 @@ pub fn run() {
             delete_message,
             send_text,
             send_file,
+            send_folder,
             sync_peer,
             set_peer_addr,
             download_attachment,
@@ -2129,8 +2260,11 @@ pub fn run() {
             cancel_transfer,
             get_auto_accept_policy,
             set_auto_accept_policy,
+            get_peer_auto_accept_policy,
+            set_peer_auto_accept_policy,
             get_storage_stats,
             clear_preview_cache,
+            reclaim_space,
             get_peer_summaries,
             stage_pasted_image,
             read_clipboard_files,

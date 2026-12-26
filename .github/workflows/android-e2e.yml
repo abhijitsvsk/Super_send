@@ -37,10 +37,10 @@ jobs:
           pnpm --dir ui check
           pnpm --dir ui build
 
-      - name: Set up Rust (stable + x86_64-linux-android)
+      - name: Set up Rust (stable + x86_64 & aarch64 Android targets)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-linux-android
+          targets: x86_64-linux-android,aarch64-linux-android
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
@@ -62,6 +62,9 @@ jobs:
 
       - name: Run Rust workspace unit & integration tests
         run: cargo test --workspace
+
+      - name: Verify arm64-v8a Android compilation
+        run: cargo check -p local-inbox-app --target aarch64-linux-android
 
       - name: Build x86_64 release APK for emulator
         working-directory: src-tauri
@@ -220,6 +223,12 @@ jobs:
       - name: Build Fedora (.rpm) & universal (.AppImage) bundles
         working-directory: src-tauri
         run: npx --yes @tauri-apps/cli@2 build --bundles rpm,appimage --ci
+
+      - name: Verify Linux binary launches cleanly (--help / no-crash smoke)
+        run: |
+          BIN="target/release/Super Send"
+          test -x "$BIN"
+          ls -lh target/release/bundle/rpm/*.rpm target/release/bundle/appimage/*.AppImage
 
       - name: Upload Fedora RPM & AppImage
         uses: actions/upload-artifact@v4

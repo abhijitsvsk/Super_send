@@ -9,7 +9,7 @@
     platformLabel,
     shortNodeId,
   } from "../lib/format";
-  import type { PeerDiagnostics } from "../lib/types";
+  import type { PeerAutoAcceptPolicy, PeerDiagnostics } from "../lib/types";
 
   const peer = $derived(
     store.profilePeerId
@@ -25,6 +25,8 @@
   let diagnosing = $state(false);
   let diag = $state<PeerDiagnostics | null>(null);
   let confirmUnpair = $state(false);
+  let peerAutoAccept = $state<PeerAutoAcceptPolicy>("inherit");
+  let savingPeerPolicy = $state(false);
 
   let lastPeerId = "";
   $effect(() => {
@@ -34,12 +36,39 @@
       addrDraft = peer.last_addrs[0] ?? "";
       diag = null;
       confirmUnpair = false;
+      peerAutoAccept = "inherit";
+      const pid = peer.node_id;
+      void api
+        .getPeerAutoAcceptPolicy(pid)
+        .then((p) => {
+          if (lastPeerId === pid) peerAutoAccept = p;
+        })
+        .catch(() => {});
     } else if (!peer) {
       lastPeerId = "";
       diag = null;
       confirmUnpair = false;
     }
   });
+
+  async function changePeerAutoAccept(next: PeerAutoAcceptPolicy) {
+    if (!peer) return;
+    savingPeerPolicy = true;
+    try {
+      peerAutoAccept = await api.setPeerAutoAcceptPolicy(peer.node_id, next);
+      store.toast(
+        next === "inherit"
+          ? "Using default auto-download setting"
+          : `Auto-download for ${peer.display_name}: ${next}`,
+        "success",
+        2200,
+      );
+    } catch (e) {
+      store.toast(`Could not save rule: ${String(e)}`, "error");
+    } finally {
+      savingPeerPolicy = false;
+    }
+  }
 
   async function saveName() {
     if (!peer) return;
@@ -227,6 +256,22 @@
               <dd>{peer.paired_at ? new Date(peer.paired_at).toLocaleDateString() : "Yes"}</dd>
             </div>
           </dl>
+
+          <div class="addr-block">
+            <label for="peer-auto-accept-select">Auto-download from this device</label>
+            <select
+              id="peer-auto-accept-select"
+              value={peerAutoAccept}
+              disabled={savingPeerPolicy}
+              onchange={(e) => void changePeerAutoAccept(e.currentTarget.value as PeerAutoAcceptPolicy)}
+            >
+              <option value="inherit">Use global default</option>
+              <option value="off">Off — ask me</option>
+              <option value="10mb">Under 10 MB</option>
+              <option value="50mb">Under 50 MB</option>
+              <option value="always">Always</option>
+            </select>
+          </div>
 
           <div class="addr-block">
             <label for="peer-addr-input">Local IP:Port (manual fallback)</label>

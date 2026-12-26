@@ -193,6 +193,54 @@
     }
   }
 
+  function isAlbumCandidate(msg: MessageRecord): boolean {
+    if (msg.body.trim().length > 0 || msg.reply_to_id) return false;
+    if (msg.attachments.length !== 1) return false;
+    const att = msg.attachments[0];
+    return isImageMime(att.mime_type, att.file_name);
+  }
+
+  type TimelineEntry =
+    | { kind: "single"; msg: MessageRecord; showDate: boolean }
+    | { kind: "album"; msgs: MessageRecord[]; showDate: boolean };
+
+  const timelineEntries = $derived.by((): TimelineEntry[] => {
+    const out: TimelineEntry[] = [];
+    const list = store.messages;
+    let i = 0;
+    while (i < list.length) {
+      const msg = list[i];
+      const prev = i > 0 ? list[i - 1] : null;
+      const showDate = !prev || dateKey(prev.created_at) !== dateKey(msg.created_at);
+      if (isAlbumCandidate(msg)) {
+        const group: MessageRecord[] = [msg];
+        let j = i + 1;
+        while (j < list.length && group.length < 9) {
+          const next = list[j];
+          if (
+            isAlbumCandidate(next) &&
+            next.sender_id === msg.sender_id &&
+            dateKey(next.created_at) === dateKey(msg.created_at) &&
+            Math.abs(next.created_at - group[group.length - 1].created_at) <= 60_000
+          ) {
+            group.push(next);
+            j += 1;
+          } else {
+            break;
+          }
+        }
+        if (group.length >= 2) {
+          out.push({ kind: "album", msgs: group, showDate });
+          i = j;
+          continue;
+        }
+      }
+      out.push({ kind: "single", msg, showDate });
+      i += 1;
+    }
+    return out;
+  });
+
   function emptyStateCopy(): { title: string; desc: string } {
     if (store.searchQuery.trim()) {
       return {
@@ -262,17 +310,55 @@
         </div>
       {/if}
 
-      {#each store.messages as msg, idx (msg.id)}
-        {@const prev = idx > 0 ? store.messages[idx - 1] : null}
-        {@const showDate = !prev || dateKey(prev.created_at) !== dateKey(msg.created_at)}
+      {#each timelineEntries as entry (entry.kind === "album" ? `album-${entry.msgs[0].id}` : entry.msg.id)}
+        {@const msg = entry.kind === "album" ? entry.msgs[0] : entry.msg}
+        {@const showDate = entry.showDate}
         {@const mine = isMine(msg)}
-        {@const replyText = findReplySnippet(msg.reply_to_id)}
+        {@const replyText = entry.kind === "single" ? findReplySnippet(msg.reply_to_id) : null}
 
         {#if showDate}
           <div class="date-sep">
             <span>{formatDateHeading(msg.created_at)}</span>
           </div>
         {/if}
+
+        {#if entry.kind === "album"}
+          <div class="msg-row" class:mine>
+            <article class="bubble anim-bubble album-bubble" class:mine>
+              <div class="album-grid count-{Math.min(entry.msgs.length, 4)}">
+                {#each entry.msgs as am (am.id)}
+                  {@const att = am.attachments[0]}
+                  {@const preview = !brokenImages[att.id] ? api.thumbDataUrl(att.thumb_bytes) : null}
+                  <button
+                    type="button"
+                    class="album-tile"
+                    onclick={() => void openLightbox(am, att)}
+                    title={att.file_name}
+                  >
+                    {#if preview}
+                      <img
+                        src={preview}
+                        alt={att.file_name}
+                        loading="lazy"
+                        onerror={() => {
+                          brokenImages = { ...brokenImages, [att.id]: true };
+                        }}
+                      />
+                    {:else}
+                      <div class="album-placeholder">
+                        <Icon name="image" size={18} />
+                        <span>{att.file_name}</span>
+                      </div>
+                    {/if}
+                  </button>
+                {/each}
+              </div>
+              <div class="bubble-meta tabular">
+                <span>{entry.msgs.length} photos · {formatTime(entry.msgs[entry.msgs.length - 1].created_at)}</span>
+              </div>
+            </article>
+          </div>
+        {:else}
 
         <div class="msg-row" class:mine>
           <article class="bubble anim-bubble" class:mine class:menu-open={openMenuMsgId === msg.id}>
@@ -529,6 +615,7 @@
             </div>
           </article>
         </div>
+        {/if}
       {/each}
     </div>
   {/if}
@@ -742,6 +829,54 @@
     overflow-x: auto;
     white-space: pre;
     color: var(--ink);
+  }
+
+  .album-bubble {
+    padding: 6px;
+  }
+  .album-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(110px, 150px));
+    gap: 4px;
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .album-grid.count-3 {
+    grid-template-columns: repeat(3, minmax(84px, 108px));
+  }
+  .album-tile {
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--bg-canvas);
+    aspect-ratio: 1 / 1;
+    display: block;
+  }
+  .album-tile img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .album-placeholder {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 6px;
+    color: var(--ink-muted);
+    font-size: 10.5px;
+    text-align: center;
+  }
+  .album-placeholder span {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .att-stack {
