@@ -148,6 +148,49 @@ impl Database {
         Ok(())
     }
 
+    /// Advances `last_sync_seq` strictly along the highest **contiguous** sequence received
+    /// from `node_id` so an out-of-order push (#2 arriving before #1) never skips #1 forever.
+    pub async fn advance_peer_sync_seq_contiguous(&self, node_id: &str) -> Result<u64> {
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
+        let current: Option<(i64,)> =
+            sqlx::query_as("SELECT last_sync_seq FROM peers WHERE node_id = ?")
+                .bind(node_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((cur_i64,)) = current else {
+            tx.commit().await?;
+            return Ok(0);
+        };
+        let mut cursor = cur_i64.max(0) as u64;
+        let rows: Vec<(i64,)> = sqlx::query_as(
+            "SELECT seq FROM messages
+             WHERE sender_id = ? AND peer_id = ? AND seq > ?
+             ORDER BY seq ASC",
+        )
+        .bind(node_id)
+        .bind(node_id)
+        .bind(cursor as i64)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (s_i64,) in rows {
+            let s = s_i64.max(0) as u64;
+            if s == cursor + 1 {
+                cursor = s;
+            } else if s > cursor + 1 {
+                break;
+            }
+        }
+        if cursor > cur_i64.max(0) as u64 {
+            sqlx::query("UPDATE peers SET last_sync_seq = ? WHERE node_id = ?")
+                .bind(cursor as i64)
+                .bind(node_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(cursor)
+    }
+
     pub async fn rename_peer(&self, node_id: &str, new_name: &str) -> Result<()> {
         let trimmed = new_name.trim();
         if trimmed.is_empty() {

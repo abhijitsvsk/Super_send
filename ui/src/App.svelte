@@ -18,7 +18,22 @@
   import runnerLight from "./assets/runner-light.png";
 
   let dragging = $state(false);
+  let approvalSecsLeft = $state(0);
   const logoSrc = $derived(store.theme === "dark" ? runnerDark : runnerLight);
+
+  $effect(() => {
+    const req = store.pendingPairingApproval;
+    if (!req) {
+      approvalSecsLeft = 0;
+      return;
+    }
+    const update = () => {
+      approvalSecsLeft = Math.max(0, Math.ceil((req.expires_at - Date.now()) / 1000));
+    };
+    update();
+    const t = setInterval(update, 500);
+    return () => clearInterval(t);
+  });
 
   onMount(() => {
     void store.init();
@@ -114,6 +129,40 @@
   <SettingsDrawer />
   <PeerProfileDrawer />
   <ToastHost />
+
+  {#if store.pendingPairingApproval}
+    <div class="approval-backdrop anim-modal-backdrop" role="presentation">
+      <div
+        class="approval-card anim-modal-card"
+        role="alertdialog"
+        aria-modal="true"
+        aria-label="Approve pairing request"
+      >
+        <div class="approval-icon"><Icon name="shield" size={22} /></div>
+        <h3>Approve {store.pendingPairingApproval.display_name} (SAS {store.pendingPairingApproval.sas})?</h3>
+        <p class="approval-sub tabular">
+          Confirm this 6-digit code matches the other screen before trusting it. Expires in {approvalSecsLeft}s.
+        </p>
+        <div class="approval-sas tabular">{store.pendingPairingApproval.sas}</div>
+        <div class="approval-actions">
+          <button
+            type="button"
+            class="approval-reject"
+            onclick={() => void store.respondPairingApproval(false)}
+          >
+            Reject
+          </button>
+          <button
+            type="button"
+            class="approval-approve"
+            onclick={() => void store.respondPairingApproval(true)}
+          >
+            Approve
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
 {/if}
 
 <style>
@@ -290,5 +339,94 @@
       transform: translateX(0);
       visibility: visible;
     }
+  }
+
+  .approval-backdrop {
+    position: fixed;
+    inset: 0;
+    background: var(--scrim);
+    display: grid;
+    place-items: center;
+    padding: 16px;
+    z-index: 90;
+    backdrop-filter: blur(4px);
+  }
+
+  .approval-card {
+    width: 100%;
+    max-width: 380px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-lg);
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 10px;
+  }
+
+  .approval-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    color: var(--accent);
+    display: grid;
+    place-items: center;
+  }
+
+  .approval-card h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+  }
+
+  .approval-sub {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--ink-muted);
+    line-height: 1.45;
+  }
+
+  .approval-sas {
+    font-size: 28px;
+    font-weight: 800;
+    letter-spacing: 0.22em;
+    padding: 8px 16px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    margin: 4px 0;
+  }
+
+  .approval-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-top: 6px;
+  }
+
+  .approval-reject,
+  .approval-approve {
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    padding: 10px 14px;
+    font-weight: 600;
+    font-size: 13.5px;
+    cursor: pointer;
+  }
+
+  .approval-reject {
+    background: var(--bg-elevated);
+    color: var(--ink);
+  }
+
+  .approval-approve {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: transparent;
   }
 </style>

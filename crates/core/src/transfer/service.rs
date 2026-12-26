@@ -6,16 +6,17 @@ use crate::db::Database;
 use crate::error::{InboxError, Result};
 use crate::net::blob_access::BlobAccessController;
 use crate::net::endpoint::bind_local_only_endpoint;
-use crate::net::hotspot::{detect_default_gateways, is_local_ip};
+use crate::net::hotspot::{detect_default_gateways, detect_default_gateways_cached, is_local_ip};
 use crate::net::lan_beacon::{
     bind_beacon_socket, broadcast_targets, build_signed_beacon, now_unix_secs, verify_beacon,
     MAX_BEACON_BYTES,
 };
-use crate::net::pairing::{derive_sas_code, PairingTicket};
+use crate::net::pairing::{derive_sas_code, PairingTicket, MAX_PAIRING_DIRECT_ADDRS};
 use crate::net::sync_proto::{read_frame, write_frame, AttachmentMeta, SyncFrame, SYNC_ALPN};
 use crate::security::keys::{load_or_create_file_key, load_or_create_secret_key};
 use crate::security::sanitize::{
-    is_shared_incoming_path, sanitize_file_name, strip_windows_verbatim, unique_destination_path,
+    is_pasted_tmp_path, is_shared_incoming_path, sanitize_file_name, strip_windows_verbatim,
+    unique_destination_path,
 };
 use crate::transfer::progress::{InboxEvent, ProgressSampler};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -63,7 +64,107 @@ pub struct PeerDiagnostics {
 pub const MAX_UPDATE_APK_BYTES: u64 = 250 * 1024 * 1024;
 pub const MAX_THUMB_SOURCE_BYTES: u64 = 25 * 1024 * 1024;
 pub const MAX_THUMB_OUTPUT_BYTES: usize = 32 * 1024;
+pub const MAX_INCOMING_THUMB_BYTES: usize = 40 * 1024;
 pub const PREVIEW_MAX_AGE_SECS: u64 = 24 * 60 * 60;
+pub const PAIRING_APPROVAL_TIMEOUT_SECS: u64 = 30;
+const DISK_SPACE_SAFETY_MARGIN_MAX: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, Default)]
+pub struct SyncResult {
+    pub sent: usize,
+    pub received: usize,
+}
+
+/// Decodes an untrusted incoming base64 thumbnail while strictly enforcing `MAX_INCOMING_THUMB_BYTES`.
+pub fn decode_thumb_base64(encoded: &str) -> Option<Vec<u8>> {
+    // Reject obviously oversized payloads before allocating a decode buffer.
+    let max_b64_len = (MAX_INCOMING_THUMB_BYTES * 4) / 3 + 4;
+    if encoded.is_empty() || encoded.len() > max_b64_len {
+        return None;
+    }
+    let decoded = BASE64.decode(encoded).ok()?;
+    if decoded.len() <= MAX_INCOMING_THUMB_BYTES {
+        Some(decoded)
+    } else {
+        None
+    }
+}
+
+/// Returns free space in bytes available to the current user at `path` (or its closest existing ancestor).
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lpDirectoryName: *const u16,
+                lpFreeBytesAvailableToCaller: *mut u64,
+                lpTotalNumberOfBytes: *mut u64,
+                lpTotalNumberOfFreeBytes: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = probe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut avail: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            Some(avail)
+        } else {
+            None
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc == 0 {
+            Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        let _ = probe;
+        None
+    }
+}
+
+/// Ensures `path` has enough free disk space for `needed_bytes` plus a small safety margin.
+pub fn check_free_space(path: &Path, needed_bytes: u64) -> Result<()> {
+    if needed_bytes == 0 {
+        return Ok(());
+    }
+    let Some(available) = available_disk_bytes(path) else {
+        return Ok(());
+    };
+    let margin = (needed_bytes / 10).min(DISK_SPACE_SAFETY_MARGIN_MAX);
+    let required = needed_bytes.saturating_add(margin);
+    if available < required {
+        return Err(InboxError::InsufficientSpace {
+            needed: required,
+            available,
+        });
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StorageStats {
@@ -227,12 +328,17 @@ struct Inner {
     active_download_cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     /// Wakes the LAN broadcast beacon loop immediately on send/resume/diagnose.
     beacon_poke: Arc<Notify>,
+    beacon_fast_until_ms: Arc<AtomicU64>,
     beacon_listening: Arc<AtomicBool>,
     mdns_active: bool,
     last_beacon_addrs: Arc<Mutex<HashMap<String, (SocketAddr, Instant)>>>,
     /// Single-use active pairing nonces -> unix expiry seconds.
     /// Prevents unsolicited LAN devices from auto-trusting themselves.
     active_pairing_nonces: Arc<Mutex<HashMap<String, i64>>>,
+    /// Pending pre-trust pairing approvals keyed by `request_id`.
+    pending_pair_approvals: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
+    /// Per-peer outbound push locks so message #2 never overtakes message #1.
+    peer_push_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Background discovery & queued-message retry tasks aborted on shutdown.
     bg_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -283,6 +389,10 @@ impl InboxService {
         let preview_dir = config.preview_cache_dir();
         let _ = fs::create_dir_all(&preview_dir);
         prune_dir_older_than(&preview_dir, Duration::from_secs(PREVIEW_MAX_AGE_SECS));
+        let pasted_tmp_dir = config.data_dir.join("pasted_tmp");
+        if pasted_tmp_dir.exists() {
+            prune_dir_older_than(&pasted_tmp_dir, Duration::from_secs(PREVIEW_MAX_AGE_SECS));
+        }
 
         let persisted_auto = db
             .get_setting("auto_accept_policy")
@@ -431,11 +541,17 @@ impl InboxService {
         let active_download_cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let beacon_poke = Arc::new(Notify::new());
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let beacon_fast_until_ms = Arc::new(AtomicU64::new(now_ms + 30_000));
         let beacon_listening = Arc::new(AtomicBool::new(false));
         let mdns_active = mdns.is_some();
         let last_beacon_addrs: Arc<Mutex<HashMap<String, (SocketAddr, Instant)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let active_pairing_nonces = Arc::new(Mutex::new(HashMap::new()));
+        let pending_pair_approvals: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let peer_push_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
         let display_name = Arc::new(std::sync::RwLock::new(initial_name));
         let download_dir = Arc::new(std::sync::RwLock::new(initial_download_dir));
@@ -458,6 +574,7 @@ impl InboxService {
             active_transfer_count: active_transfer_count.clone(),
             active_download_cancels: active_download_cancels.clone(),
             active_pairing_nonces: active_pairing_nonces.clone(),
+            pending_pair_approvals: pending_pair_approvals.clone(),
         };
 
         let blobs_proto = AuthorizedBlobsHandler {
@@ -496,10 +613,13 @@ impl InboxService {
                 gc_parked_tags,
                 active_download_cancels,
                 beacon_poke: beacon_poke.clone(),
+                beacon_fast_until_ms: beacon_fast_until_ms.clone(),
                 beacon_listening: beacon_listening.clone(),
                 mdns_active,
                 last_beacon_addrs: last_beacon_addrs.clone(),
                 active_pairing_nonces,
+                pending_pair_approvals,
+                peer_push_locks,
                 bg_tasks: Mutex::new(Vec::new()),
             }),
         };
@@ -537,28 +657,39 @@ impl InboxService {
             svc.inner.bg_tasks.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
         }
 
-        // 2. Periodically retry queued outgoing messages & poke LAN beacon so hotspot<->Wi-Fi transitions recover automatically.
+        // 2. Adaptively retry queued outgoing messages & poke LAN beacon so hotspot<->Wi-Fi transitions recover automatically.
         {
             let svc_retry = svc.clone();
             let handle = tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(6));
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut idle_secs = 6u64;
                 loop {
-                    tick.tick().await;
+                    tokio::time::sleep(Duration::from_secs(idle_secs)).await;
                     let Ok(peers) = svc_retry.inner.db.list_trusted_peers().await else {
                         continue;
                     };
                     let mut had_queued = false;
+                    let mut any_delivered = false;
                     for peer in peers {
                         if let Ok(queued) = svc_retry.inner.db.list_queued_messages(&peer.node_id, 20).await {
                             if !queued.is_empty() {
                                 had_queued = true;
-                                let _ = svc_retry.flush_queued_messages(&peer.node_id).await;
+                                if let Ok(sent) = svc_retry.flush_queued_messages(&peer.node_id).await {
+                                    if sent > 0 {
+                                        any_delivered = true;
+                                    }
+                                }
                             }
                         }
                     }
                     if had_queued {
                         svc_retry.poke_discovery();
+                        idle_secs = if any_delivered {
+                            6
+                        } else {
+                            (idle_secs * 2).min(30)
+                        };
+                    } else {
+                        idle_secs = 10;
                     }
                 }
             });
@@ -566,6 +697,7 @@ impl InboxService {
         }
 
         // 3. Ed25519-signed local-only UDP LAN broadcast beacon (survives Wi-Fi extenders blocking mDNS).
+        // Uses adaptive backoff (4s -> 8s -> 16s -> 30s) when idle and resets to 4s on poke/send.
         if let Some(beacon_port) = config_enable_beacon(&svc.inner.config) {
             let svc_beacon = svc.clone();
             let local_id = svc.node_id();
@@ -588,8 +720,7 @@ impl InboxService {
                     .inner
                     .beacon_listening
                     .store(listening, Ordering::SeqCst);
-                let mut send_tick = tokio::time::interval(Duration::from_secs(4));
-                send_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut current_interval = Duration::from_secs(4);
                 let mut recv_buf = [0u8; MAX_BEACON_BYTES + 16];
 
                 loop {
@@ -603,9 +734,12 @@ impl InboxService {
                             custom.clone()
                         } else {
                             let local_addrs = svc_beacon.local_addrs();
-                            let gateways = tokio::task::spawn_blocking(detect_default_gateways)
-                                .await
-                                .unwrap_or_default();
+                            let local_addrs_for_gw = local_addrs.clone();
+                            let gateways = tokio::task::spawn_blocking(move || {
+                                detect_default_gateways_cached(&local_addrs_for_gw)
+                            })
+                            .await
+                            .unwrap_or_default();
                             broadcast_targets(&local_addrs, &gateways, beacon_port)
                         };
                         for target in targets {
@@ -613,12 +747,23 @@ impl InboxService {
                         }
                     };
 
+                    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                    let fast_until = svc_beacon.inner.beacon_fast_until_ms.load(Ordering::SeqCst);
+                    if now_ms < fast_until {
+                        current_interval = Duration::from_secs(4);
+                    }
+
                     if listening {
                         tokio::select! {
-                            _ = send_tick.tick() => {
+                            _ = tokio::time::sleep(current_interval) => {
                                 send_now.await;
+                                let now_after = Utc::now().timestamp_millis().max(0) as u64;
+                                if now_after >= svc_beacon.inner.beacon_fast_until_ms.load(Ordering::SeqCst) {
+                                    current_interval = (current_interval * 2).min(Duration::from_secs(30));
+                                }
                             }
                             _ = svc_beacon.inner.beacon_poke.notified() => {
+                                current_interval = Duration::from_secs(4);
                                 send_now.await;
                             }
                             res = sock.recv_from(&mut recv_buf) => {
@@ -636,8 +781,17 @@ impl InboxService {
                         }
                     } else {
                         tokio::select! {
-                            _ = send_tick.tick() => send_now.await,
-                            _ = svc_beacon.inner.beacon_poke.notified() => send_now.await,
+                            _ = tokio::time::sleep(current_interval) => {
+                                send_now.await;
+                                let now_after = Utc::now().timestamp_millis().max(0) as u64;
+                                if now_after >= svc_beacon.inner.beacon_fast_until_ms.load(Ordering::SeqCst) {
+                                    current_interval = (current_interval * 2).min(Duration::from_secs(30));
+                                }
+                            }
+                            _ = svc_beacon.inner.beacon_poke.notified() => {
+                                current_interval = Duration::from_secs(4);
+                                send_now.await;
+                            }
                         }
                     }
                 }
@@ -698,7 +852,51 @@ impl InboxService {
 
     /// Triggers an immediate signed LAN beacon burst (e.g. on app resume or Wi-Fi switch).
     pub fn poke_discovery(&self) {
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        self.inner
+            .beacon_fast_until_ms
+            .store(now_ms + 30_000, Ordering::SeqCst);
         self.inner.beacon_poke.notify_one();
+    }
+
+    fn peer_push_lock(&self, peer_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .inner
+            .peer_push_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(peer_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Unpairs a peer in SQLite AND immediately revokes its in-memory `blob_access` grants.
+    pub async fn unpair_peer(&self, peer_id: &str) -> Result<()> {
+        self.inner.db.unpair_peer(peer_id).await?;
+        if let Ok(remote_id) = EndpointId::from_str(peer_id) {
+            self.inner.blob_access.revoke_peer(&remote_id);
+        }
+        self.inner
+            .peer_push_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer_id);
+        Ok(())
+    }
+
+    /// Responds to a pending pre-trust `PairingApprovalRequired` prompt.
+    pub fn respond_pairing_approval(&self, request_id: &str, approved: bool) -> bool {
+        let tx = self
+            .inner
+            .pending_pair_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id);
+        if let Some(sender) = tx {
+            sender.send(approved).is_ok()
+        } else {
+            false
+        }
     }
 
     pub fn node_id(&self) -> EndpointId {
@@ -847,6 +1045,9 @@ impl InboxService {
             .collect();
         if drop_set.is_empty() {
             return;
+        }
+        for hash in &drop_set {
+            self.inner.blob_access.revoke_hash(hash);
         }
         self.inner
             .gc_parked_tags
@@ -1123,6 +1324,7 @@ impl InboxService {
                 let _ = self.inner.events.send(InboxEvent::PeerPaired {
                     node_id: peer.node_id.clone(),
                     display_name: peer.display_name.clone(),
+                    sas: Some(local_sas.clone()),
                 });
                 Ok((peer, local_sas))
             }
@@ -1168,10 +1370,11 @@ impl InboxService {
         if peer_id != "self" {
             self.poke_discovery();
             let svc = self.clone();
-            let msg_clone = msg.clone();
+            let pid = peer_id.to_string();
+            let msg_id = msg.id.clone();
             tokio::spawn(async move {
-                if let Err(err) = svc.push_message_to_peer(&msg_clone).await {
-                    tracing::warn!(%err, msg_id = %msg_clone.id, "peer offline; message stays queued for sync");
+                if let Err(err) = svc.flush_queued_messages(&pid).await {
+                    tracing::warn!(%err, %msg_id, "peer offline; message stays queued for sync");
                 }
             });
         }
@@ -1189,8 +1392,10 @@ impl InboxService {
         caption: impl Into<String>,
     ) -> Result<MessageRecord> {
         let abs_path = fs::canonicalize(file_path)?;
-        let is_android_staged = cfg!(target_os = "android") && is_shared_incoming_path(&abs_path);
-        self.send_file_message_inner(peer_id, &abs_path, caption, is_android_staged)
+        let is_staged =
+            (cfg!(target_os = "android") && is_shared_incoming_path(&abs_path))
+                || is_pasted_tmp_path(&abs_path);
+        self.send_file_message_inner(peer_id, &abs_path, caption, is_staged)
             .await
     }
 
@@ -1221,6 +1426,21 @@ impl InboxService {
             .to_string();
         let size_bytes = meta.len();
 
+        let remote_id_opt = if peer_id != "self" {
+            let remote_id = EndpointId::from_str(peer_id)
+                .map_err(|e| InboxError::InvalidPath(format!("invalid peer id: {e}")))?;
+            if !self.inner.db.is_peer_trusted(peer_id).await? {
+                return Err(InboxError::UntrustedPeer(peer_id.to_string()));
+            }
+            Some(remote_id)
+        } else {
+            None
+        };
+
+        if staged_copy {
+            check_free_space(&self.inner.config.blob_store_dir(), size_bytes)?;
+        }
+
         let import_mode = if staged_copy {
             ImportMode::Copy
         } else {
@@ -1242,12 +1462,7 @@ impl InboxService {
         let hash = add_tag.hash();
         let hash_hex = hash.to_string();
 
-        if peer_id != "self" {
-            let remote_id = EndpointId::from_str(peer_id)
-                .map_err(|e| InboxError::InvalidPath(format!("invalid peer id: {e}")))?;
-            if !self.inner.db.is_peer_trusted(peer_id).await? {
-                return Err(InboxError::UntrustedPeer(peer_id.to_string()));
-            }
+        if let Some(remote_id) = remote_id_opt {
             self.inner.blob_access.authorize_peer(remote_id, hash);
         }
 
@@ -1332,10 +1547,11 @@ impl InboxService {
         if peer_id != "self" {
             self.poke_discovery();
             let svc = self.clone();
-            let msg_clone = msg.clone();
+            let pid = peer_id.to_string();
+            let msg_id = msg.id.clone();
             tokio::spawn(async move {
-                if let Err(err) = svc.push_message_to_peer(&msg_clone).await {
-                    tracing::warn!(%err, msg_id = %msg_clone.id, "peer offline; file message stays queued for sync");
+                if let Err(err) = svc.flush_queued_messages(&pid).await {
+                    tracing::warn!(%err, %msg_id, "peer offline; file message stays queued for sync");
                 }
             });
         }
@@ -1362,6 +1578,8 @@ impl InboxService {
     }
 
     async fn flush_queued_messages(&self, peer_id: &str) -> Result<usize> {
+        let lock = self.peer_push_lock(peer_id);
+        let _guard = lock.lock().await;
         let queued = self.inner.db.list_queued_messages(peer_id, 50).await?;
         if queued.is_empty() {
             return Ok(0);
@@ -1379,9 +1597,14 @@ impl InboxService {
             .connect_peer_multi(&peer)
             .await
             .map_err(|e| InboxError::Network(format!("flush connect failed: {e}")))?;
+        self.flush_queued_on_conn(&conn, &peer).await
+    }
+
+    async fn flush_queued_on_conn(&self, conn: &Connection, peer: &PeerRecord) -> Result<usize> {
+        let queued = self.inner.db.list_queued_messages(&peer.node_id, 50).await?;
         let mut sent = 0usize;
         for msg in queued {
-            if self.push_message_on_conn(&conn, &peer, &msg).await.is_ok() {
+            if self.push_message_on_conn(conn, peer, &msg).await.is_ok() {
                 sent += 1;
             } else {
                 break;
@@ -1390,8 +1613,9 @@ impl InboxService {
         Ok(sent)
     }
 
-    /// Requests any missed messages from a paired peer since our last `last_sync_seq`.
-    pub async fn sync_with_peer(&self, peer_id: &str) -> Result<()> {
+    /// Flushes queued outgoing messages AND requests any missed messages from a paired peer
+    /// since our last `last_sync_seq`, returning `{ sent, received }`.
+    pub async fn sync_with_peer(&self, peer_id: &str) -> Result<SyncResult> {
         let peer = self
             .inner
             .db
@@ -1407,6 +1631,12 @@ impl InboxService {
             .await
             .map_err(|e| InboxError::Network(format!("sync connect failed: {e}")))?;
 
+        let sent = {
+            let lock = self.peer_push_lock(peer_id);
+            let _guard = lock.lock().await;
+            self.flush_queued_on_conn(&conn, &peer).await.unwrap_or(0)
+        };
+
         let (mut send, mut recv) = conn
             .open_bi()
             .await
@@ -1421,10 +1651,17 @@ impl InboxService {
         .await?;
         send.finish().map_err(|e| InboxError::Network(e.to_string()))?;
 
+        let mut received = 0usize;
+        let mut max_seen_seq = 0u64;
         while let Some(frame) = read_frame(&mut recv).await? {
             match frame {
                 SyncFrame::Message { .. } => {
-                    self.handle_incoming_message(peer_id, frame).await?;
+                    if let Some((seq, inserted)) = self.handle_incoming_message(peer_id, frame).await? {
+                        max_seen_seq = max_seen_seq.max(seq);
+                        if inserted {
+                            received += 1;
+                        }
+                    }
                 }
                 SyncFrame::Error { reason } if reason.to_lowercase().contains("untrusted") => {
                     let _ = self.inner.events.send(InboxEvent::PeerNeedsRepair {
@@ -1434,13 +1671,29 @@ impl InboxService {
                     });
                     return Err(InboxError::PeerNeedsRepair(reason));
                 }
+                SyncFrame::Error { reason } => {
+                    return Err(InboxError::Network(format!(
+                        "sync error from peer: {reason}"
+                    )));
+                }
                 _ => {}
             }
         }
-        Ok(())
+        // Only after a complete, clean EOF from CursorSyncRequest can we advance past
+        // any sequence gaps caused by messages the sender deleted prior to sync.
+        if max_seen_seq > 0 {
+            self.inner
+                .db
+                .advance_peer_sync_seq(peer_id, max_seen_seq)
+                .await?;
+        }
+        Ok(SyncResult { sent, received })
     }
 
+    #[allow(dead_code)]
     async fn push_message_to_peer(&self, msg: &MessageRecord) -> Result<()> {
+        let lock = self.peer_push_lock(&msg.peer_id);
+        let _guard = lock.lock().await;
         let peer = self
             .inner
             .db
@@ -1532,7 +1785,7 @@ impl InboxService {
         Ok(())
     }
 
-    async fn handle_incoming_message(&self, peer_id: &str, frame: SyncFrame) -> Result<()> {
+    async fn handle_incoming_message(&self, peer_id: &str, frame: SyncFrame) -> Result<Option<(u64, bool)>> {
         let SyncFrame::Message {
             id,
             seq,
@@ -1543,7 +1796,7 @@ impl InboxService {
             attachments,
         } = frame
         else {
-            return Ok(());
+            return Ok(None);
         };
 
         let safe_kind = sanitize_kind(&kind);
@@ -1559,7 +1812,7 @@ impl InboxService {
                     mime_type: a.mime_type,
                     size_bytes: a.size_bytes,
                     local_path: None,
-                    thumb_bytes: a.thumb_base64.and_then(|s| BASE64.decode(s).ok()),
+                    thumb_bytes: a.thumb_base64.and_then(|s| decode_thumb_base64(&s)),
                     created_at,
                 })
             })
@@ -1582,7 +1835,10 @@ impl InboxService {
 
         let inserted = self.inner.db.insert_message(&msg).await?;
         let _ = self.inner.db.update_peer_seen(peer_id, &[]).await;
-        self.inner.db.advance_peer_sync_seq(peer_id, seq).await?;
+        self.inner
+            .db
+            .advance_peer_sync_seq_contiguous(peer_id)
+            .await?;
 
         if inserted {
             let _ = self.inner.events.send(InboxEvent::MessageReceived {
@@ -1611,7 +1867,7 @@ impl InboxService {
             }
         }
 
-        Ok(())
+        Ok(Some((seq, inserted)))
     }
 
     /// Downloads (or resumes from partial `FsStore` chunks) a BLAKE3-verified attachment
@@ -1622,6 +1878,7 @@ impl InboxService {
         att: &AttachmentRecord,
     ) -> Result<PathBuf> {
         let dl_dir = self.download_dir();
+        check_free_space(&self.inner.config.blob_store_dir(), att.size_bytes)?;
         let saf_hook = self
             .inner
             .saf_export_hook
@@ -2106,6 +2363,7 @@ struct SyncProtocolHandler {
     active_transfer_count: Arc<AtomicUsize>,
     active_download_cancels: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     active_pairing_nonces: Arc<Mutex<HashMap<String, i64>>>,
+    pending_pair_approvals: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>,
 }
 
 impl std::fmt::Debug for SyncProtocolHandler {
@@ -2169,21 +2427,85 @@ impl ProtocolHandler for SyncProtocolHandler {
                         std::io::ErrorKind::InvalidData,
                         "invalid nonce",
                     )))?;
+                let mut safe_direct_addrs = direct_addrs;
+                safe_direct_addrs.retain(|sa| sa.port() > 0 && is_local_ip(&sa.ip()));
+                safe_direct_addrs.truncate(MAX_PAIRING_DIRECT_ADDRS);
+
                 let sas = derive_sas_code(self.endpoint.id(), remote_id, &nonce);
+
+                if self.config.require_pairing_approval {
+                    let request_id = Ulid::new().to_string();
+                    let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+                    {
+                        let mut pending = self
+                            .pending_pair_approvals
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        pending.insert(request_id.clone(), tx);
+                    }
+                    let _ = self.events.send(InboxEvent::PairingApprovalRequired {
+                        request_id: request_id.clone(),
+                        node_id: peer_str.clone(),
+                        display_name: device_name.clone(),
+                        device_kind: device_kind.clone(),
+                        sas: sas.clone(),
+                        expires_in_secs: PAIRING_APPROVAL_TIMEOUT_SECS,
+                    });
+
+                    let approved = tokio::time::timeout(
+                        Duration::from_secs(PAIRING_APPROVAL_TIMEOUT_SECS),
+                        rx,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or(false);
+
+                    {
+                        let mut pending = self
+                            .pending_pair_approvals
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        pending.remove(&request_id);
+                    }
+
+                    if !approved {
+                        tracing::info!(%peer_str, "incoming PairRequest rejected or timed out");
+                        let my_display_name = self
+                            .display_name
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let _ = write_frame(
+                            &mut send,
+                            &SyncFrame::PairResponse {
+                                device_name: my_display_name,
+                                device_kind: self.config.device_kind.as_str().to_string(),
+                                sas_code: sas,
+                                accepted: false,
+                            },
+                        )
+                        .await;
+                        let _ = send.finish();
+                        let _ = send.stopped().await;
+                        return Ok(());
+                    }
+                }
 
                 let _ = self
                     .db
-                    .upsert_paired_peer(&peer_str, &device_name, &device_kind, &direct_addrs)
+                    .upsert_paired_peer(&peer_str, &device_name, &device_kind, &safe_direct_addrs)
                     .await
                     .map_err(AcceptError::from_err)?;
                 self.memory_lookup.add_endpoint_info(EndpointAddr::from_parts(
                     remote_id,
-                    direct_addrs.iter().copied().map(TransportAddr::Ip),
+                    safe_direct_addrs.iter().copied().map(TransportAddr::Ip),
                 ));
 
                 let _ = self.events.send(InboxEvent::PeerPaired {
                     node_id: peer_str.clone(),
                     display_name: device_name,
+                    sas: Some(sas.clone()),
                 });
 
                 let my_display_name = self
@@ -2245,7 +2567,7 @@ impl ProtocolHandler for SyncProtocolHandler {
                             mime_type: a.mime_type,
                             size_bytes: a.size_bytes,
                             local_path: None,
-                            thumb_bytes: a.thumb_base64.and_then(|s| BASE64.decode(s).ok()),
+                            thumb_bytes: a.thumb_base64.and_then(|s| decode_thumb_base64(&s)),
                             created_at,
                         })
                     })
@@ -2289,7 +2611,7 @@ impl ProtocolHandler for SyncProtocolHandler {
                     });
                 }
                 self.db
-                    .advance_peer_sync_seq(&peer_str, seq)
+                    .advance_peer_sync_seq_contiguous(&peer_str)
                     .await
                     .map_err(AcceptError::from_err)?;
                 if inserted {
@@ -2654,9 +2976,15 @@ impl ProtocolHandler for AuthorizedBlobsHandler {
             match req {
                 iroh_blobs::protocol::Request::Get(get_req) => {
                     let hash_str = get_req.hash.to_string();
-                    let mut authorized = self.blob_access.is_authorized(&remote_id, &get_req.hash);
-                    if !authorized {
-                        let peer_str = remote_id.to_string();
+                    let peer_str = remote_id.to_string();
+                    let peer_trusted = self.db.is_peer_trusted(&peer_str).await.unwrap_or(false);
+                    let mut authorized = if peer_trusted {
+                        self.blob_access.is_authorized(&remote_id, &get_req.hash)
+                    } else {
+                        self.blob_access.revoke_peer(&remote_id);
+                        false
+                    };
+                    if peer_trusted && !authorized {
                         if self
                             .db
                             .is_attachment_authorized_for_peer(&peer_str, &hash_str)
@@ -2735,6 +3063,7 @@ async fn download_attachment_inner(
         .get_peer(peer_id)
         .await?
         .ok_or_else(|| InboxError::NotFound(format!("peer {peer_id}")))?;
+    check_free_space(download_dir, att.size_bytes)?;
     let remote_id =
         EndpointId::from_str(&peer.node_id).map_err(|e| InboxError::Network(e.to_string()))?;
     let hash = Hash::from_str(&att.blake3_hash)
@@ -3811,6 +4140,200 @@ mod tests {
         }
         assert!(!grant1_data.exists(), "superseded grant1 blob must be reclaimed by GC");
         assert!(grant2_data.exists(), "new grant2 blob must survive GC");
+
+        svc.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn decode_thumb_base64_enforces_40kib_cap() {
+        let ok_bytes = vec![0xABu8; MAX_INCOMING_THUMB_BYTES];
+        let ok_b64 = BASE64.encode(&ok_bytes);
+        assert_eq!(decode_thumb_base64(&ok_b64).unwrap().len(), MAX_INCOMING_THUMB_BYTES);
+
+        let big_bytes = vec![0xCDu8; MAX_INCOMING_THUMB_BYTES + 1];
+        let big_b64 = BASE64.encode(&big_bytes);
+        assert!(decode_thumb_base64(&big_b64).is_none());
+        assert!(decode_thumb_base64("").is_none());
+    }
+
+    #[test]
+    fn disk_space_preflight_returns_insufficient_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let avail = available_disk_bytes(tmp.path()).expect("disk free space should be readable");
+        assert!(avail > 0);
+        let err = check_free_space(tmp.path(), u64::MAX / 2).unwrap_err();
+        assert!(matches!(err, InboxError::InsufficientSpace { .. }));
+        assert!(check_free_space(tmp.path(), 0).is_ok());
+    }
+
+    #[tokio::test]
+    async fn pairing_approval_reject_denies_and_approve_emits_sas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut recv_cfg = test_cfg(tmp.path(), "host", false);
+        recv_cfg.require_pairing_approval = true;
+        let host = InboxService::start_with_file_key(recv_cfg, &tmp.path().join("host.key"))
+            .await
+            .unwrap();
+        let joiner = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "joiner", false),
+            &tmp.path().join("joiner.key"),
+        )
+        .await
+        .unwrap();
+
+        let mut rx_host = host.subscribe();
+
+        // 1. Reject case: peer MUST NOT be trusted.
+        let (_, t1) = host.create_pairing_ticket().unwrap();
+        let joiner_c = joiner.clone();
+        let pair_task = tokio::spawn(async move { joiner_c.pair_with_ticket(&t1).await });
+
+        let req_id_reject = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(InboxEvent::PairingApprovalRequired { request_id, sas, .. }) = rx_host.recv().await {
+                    assert_eq!(sas.len(), 6);
+                    return request_id;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(host.respond_pairing_approval(&req_id_reject, false));
+        assert!(pair_task.await.unwrap().is_err());
+        assert!(!host
+            .db()
+            .is_peer_trusted(&joiner.node_id().to_string())
+            .await
+            .unwrap());
+
+        // 2. Approve case: both screens receive identical 6-digit SAS and peer is trusted.
+        let (_, t2) = host.create_pairing_ticket().unwrap();
+        let joiner_c2 = joiner.clone();
+        let pair_task2 = tokio::spawn(async move { joiner_c2.pair_with_ticket(&t2).await });
+
+        let (req_id_ok, host_sas) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(InboxEvent::PairingApprovalRequired { request_id, sas, .. }) = rx_host.recv().await {
+                    return (request_id, sas);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(host.respond_pairing_approval(&req_id_ok, true));
+        let (_peer, joiner_sas) = pair_task2.await.unwrap().unwrap();
+        assert_eq!(host_sas, joiner_sas);
+
+        let paired_sas = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(InboxEvent::PeerPaired { sas, .. }) = rx_host.recv().await {
+                    return sas;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(paired_sas.as_deref(), Some(host_sas.as_str()));
+        assert!(host
+            .db()
+            .is_peer_trusted(&joiner.node_id().to_string())
+            .await
+            .unwrap());
+
+        host.shutdown().await.unwrap();
+        joiner.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unpair_and_delete_revoke_blob_access_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "rev-a", false),
+            &tmp.path().join("rev-a.key"),
+        )
+        .await
+        .unwrap();
+        let b = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "rev-b", false),
+            &tmp.path().join("rev-b.key"),
+        )
+        .await
+        .unwrap();
+
+        let (_, ticket) = b.create_pairing_ticket().unwrap();
+        let (peer_b, _) = a.pair_with_ticket(&ticket).await.unwrap();
+        let b_id = b.node_id();
+
+        let file_path = tmp.path().join("secret.bin");
+        fs::write(&file_path, b"super-secret-data").unwrap();
+
+        let msg1 = a.send_file_message(&peer_b.node_id, &file_path, "first").await.unwrap();
+        let msg2 = a.send_file_message(&peer_b.node_id, &file_path, "second").await.unwrap();
+        let hash = Hash::from_str(&msg1.attachments[0].blake3_hash).unwrap();
+        assert!(a.inner.blob_access.is_authorized(&b_id, &hash));
+
+        // Deleting msg1 while msg2 still references the same hash MUST keep grant alive.
+        a.delete_message(&msg1.id).await.unwrap();
+        assert!(a.inner.blob_access.is_authorized(&b_id, &hash));
+
+        // Deleting msg2 removes the last reference -> grant MUST be revoked immediately.
+        a.delete_message(&msg2.id).await.unwrap();
+        assert!(!a.inner.blob_access.is_authorized(&b_id, &hash));
+
+        // Unpair MUST revoke even freshly re-authorized in-memory grants.
+        a.inner.blob_access.authorize_peer(b_id, hash);
+        assert!(a.inner.blob_access.is_authorized(&b_id, &hash));
+        a.unpair_peer(&peer_b.node_id).await.unwrap();
+        assert!(!a.inner.blob_access.is_authorized(&b_id, &hash));
+        assert!(!a.db().is_peer_trusted(&peer_b.node_id).await.unwrap());
+
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pasted_tmp_file_is_copied_cleared_and_deleted_after_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = InboxService::start_with_file_key(
+            test_cfg(tmp.path(), "paste", false),
+            &tmp.path().join("paste.key"),
+        )
+        .await
+        .unwrap();
+
+        let pasted_dir = svc.config().data_dir.join("pasted_tmp");
+        fs::create_dir_all(&pasted_dir).unwrap();
+        let pasted_file = pasted_dir.join("paste-test.png");
+        fs::write(&pasted_file, b"fake-png-bytes").unwrap();
+
+        let msg = svc.send_file_message("self", &pasted_file, "").await.unwrap();
+        assert!(msg.attachments[0].local_path.is_none(), "staged paste must clear local_path");
+        assert!(!pasted_file.exists(), "staged paste temp file must be deleted after commit");
+
+        svc.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pasted_tmp_prunes_stale_files_on_startup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(tmp.path(), "paste-prune", false);
+        let pasted_dir = cfg.data_dir.join("pasted_tmp");
+        fs::create_dir_all(&pasted_dir).unwrap();
+        let stale = pasted_dir.join("stale.png");
+        let fresh = pasted_dir.join("fresh.png");
+        fs::write(&stale, b"old").unwrap();
+        fs::write(&fresh, b"new").unwrap();
+        // Backdate stale file by 25 hours so startup pruning deletes it.
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+        let stale_file = fs::File::options().write(true).open(&stale).unwrap();
+        stale_file.set_modified(old_time).unwrap();
+        drop(stale_file);
+
+        let svc = InboxService::start_with_file_key(cfg, &tmp.path().join("paste-prune.key"))
+            .await
+            .unwrap();
+        assert!(!stale.exists(), "stale pasted_tmp file >24h must be pruned on startup");
+        assert!(fresh.exists(), "fresh pasted_tmp file must be kept");
 
         svc.shutdown().await.unwrap();
     }

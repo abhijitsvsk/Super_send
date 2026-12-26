@@ -119,12 +119,18 @@ class TransferForegroundService : Service() {
     }
 
     fun stop(context: Context) {
+      val stayAlive: Boolean
       synchronized(stateLock) {
         latestCount = 0
         latestLabel = null
         shouldRun = keepAlive
+        stayAlive = keepAlive
       }
-      stopIfIdle(context)
+      if (stayAlive) {
+        dispatchStart(context, 0, null, true)
+      } else {
+        stopIfIdle(context)
+      }
     }
 
     private fun stopIfIdle(context: Context) {
@@ -199,8 +205,8 @@ class TransferForegroundService : Service() {
     val label: String?
     val keepAliveNow: Boolean
     synchronized(stateLock) {
-      count = if (latestCount > 0) latestCount else (intent?.getIntExtra(EXTRA_COUNT, 0) ?: 0)
-      label = latestLabel ?: intent?.getStringExtra(EXTRA_LABEL)
+      count = if (shouldRun) latestCount else (intent?.getIntExtra(EXTRA_COUNT, 0) ?: 0)
+      label = if (count > 0) (latestLabel ?: intent?.getStringExtra(EXTRA_LABEL)) else null
       keepAliveNow = keepAlive || (intent?.getBooleanExtra(EXTRA_KEEP_ALIVE, false) ?: false)
     }
 
@@ -245,7 +251,7 @@ class TransferForegroundService : Service() {
     }
 
     acquireLocks(holdWakeLock)
-    return if (keepAliveNow) START_STICKY else START_NOT_STICKY
+    return START_NOT_STICKY
   }
 
   override fun onTimeout(startId: Int) {
@@ -305,26 +311,38 @@ class TransferForegroundService : Service() {
       }
     }
 
-    try {
-      if (wifiLock == null) {
-        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-          WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        } else {
-          @Suppress("DEPRECATION")
-          WifiManager.WIFI_MODE_FULL_HIGH_PERF
+    if (holdWakeLock) {
+      try {
+        if (wifiLock == null) {
+          val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+          val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+          } else {
+            @Suppress("DEPRECATION")
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+          }
+          wifiLock = wifi?.createWifiLock(mode, "localinbox:wifi-transfer")?.apply {
+            setReferenceCounted(false)
+          }
         }
-        wifiLock = wifi?.createWifiLock(mode, "localinbox:wifi-transfer")?.apply {
-          setReferenceCounted(false)
+        wifiLock?.let {
+          if (!it.isHeld) {
+            it.acquire()
+          }
         }
+      } catch (_: Throwable) {
+        // Best-effort lock acquisition.
       }
-      wifiLock?.let {
-        if (!it.isHeld) {
-          it.acquire()
+    } else {
+      try {
+        wifiLock?.let {
+          if (it.isHeld) it.release()
         }
+      } catch (_: Throwable) {
+        // Ignore release errors.
+      } finally {
+        wifiLock = null
       }
-    } catch (_: Throwable) {
-      // Best-effort lock acquisition.
     }
   }
 

@@ -18,7 +18,12 @@
   let tab = $state<"show" | "enter">("show");
   let ticket = $state("");
   let qrSvg = $state("");
+  let ticketCreatedAt = $state(0);
+  let ticketConsumed = $state(false);
   let loadingTicket = $state(false);
+  let lastSeenSasAt = $state(0);
+  let lastSeenInvalidatedAt = $state(0);
+  const TICKET_FRESH_MS = 9 * 60 * 1000;
 
   let pasteInput = $state("");
   let pairing = $state(false);
@@ -47,7 +52,8 @@
     const isActive = active;
     if (isActive) {
       untrack(() => {
-        if (!ticket && !loadingTicket) {
+        const isExpired = ticketCreatedAt > 0 && Date.now() - ticketCreatedAt > TICKET_FRESH_MS;
+        if ((!ticket || ticketConsumed || isExpired) && !loadingTicket) {
           void generateTicket();
         }
       });
@@ -71,12 +77,44 @@
     };
   });
 
+  $effect(() => {
+    const latest = store.lastPairedSas;
+    if (latest && latest.at > lastSeenSasAt) {
+      untrack(() => {
+        lastSeenSasAt = latest.at;
+        ticket = "";
+        qrSvg = "";
+        ticketConsumed = true;
+        if (active) {
+          pairedSas = { name: latest.name, sas: latest.sas };
+        }
+      });
+    }
+  });
+
+  $effect(() => {
+    const inv = store.pairingTicketInvalidatedAt;
+    if (inv > lastSeenInvalidatedAt) {
+      untrack(() => {
+        lastSeenInvalidatedAt = inv;
+        ticket = "";
+        qrSvg = "";
+        ticketConsumed = true;
+        if (active && !pairedSas && tab === "show" && !loadingTicket) {
+          void generateTicket();
+        }
+      });
+    }
+  });
+
   async function generateTicket() {
     loadingTicket = true;
     errorMsg = null;
     try {
       const encoded = await api.getPairingTicket();
       ticket = encoded;
+      ticketCreatedAt = Date.now();
+      ticketConsumed = false;
       qrSvg = renderSVG(encoded, {
         ecc: "L",
         border: 2,

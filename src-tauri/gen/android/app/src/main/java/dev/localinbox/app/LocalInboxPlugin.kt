@@ -43,6 +43,7 @@ import java.lang.ref.WeakReference
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
+import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.Executors
 import javax.crypto.Cipher
@@ -152,11 +153,11 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
       if (peerId.isNullOrBlank()) return
       pendingOpenPeerId = peerId
       val wv = activeWebView?.get() ?: return
-      val safe = peerId.replace("\\", "\\\\").replace("'", "\\'")
+      val safeJson = JSONObject.quote(peerId)
       wv.post {
         try {
           wv.evaluateJavascript(
-            "window.dispatchEvent(new CustomEvent('supersend-open-peer', { detail: { peerId: '$safe' } }));",
+            "window.dispatchEvent(new CustomEvent('supersend-open-peer', { detail: { peerId: $safeJson } }));",
             null
           )
         } catch (_: Throwable) {
@@ -178,12 +179,12 @@ class LocalInboxPlugin(private val activity: Activity) : Plugin(activity) {
 
     fun reportInstallStatus(status: String, message: String) {
       val wv = activeWebView?.get() ?: return
-      val safeStatus = status.replace("'", "")
-      val safeMsg = message.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ")
+      val safeStatusJson = JSONObject.quote(status)
+      val safeMsgJson = JSONObject.quote(message)
       wv.post {
         try {
           wv.evaluateJavascript(
-            "window.dispatchEvent(new CustomEvent('supersend-update-status', { detail: { status: '$safeStatus', message: '$safeMsg' } }));",
+            "window.dispatchEvent(new CustomEvent('supersend-update-status', { detail: { status: $safeStatusJson, message: $safeMsgJson } }));",
             null
           )
         } catch (_: Throwable) {

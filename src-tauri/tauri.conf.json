@@ -24,7 +24,7 @@
                                                        "scope":  [
                                                                      "$DOWNLOAD/SuperSend/**/*",
                                                                      "$APPDATA/**/*",
-                                                                     "$APPLOCALDATA/**/*"
+                                                                     "$APPLOCALDATA/preview_cache/**/*"
                                                                  ]
                                                    },
                                  "csp":  "default-src \u0027self\u0027; connect-src \u0027self\u0027 ipc: http://ipc.localhost https://ipc.localhost; img-src \u0027self\u0027 data: blob: asset: http://asset.localhost https://asset.localhost; script-src \u0027self\u0027; style-src \u0027self\u0027 \u0027unsafe-inline\u0027"

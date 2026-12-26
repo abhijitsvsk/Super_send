@@ -70,7 +70,6 @@
     savingAddr = true;
     try {
       await api.setPeerAddr(peer.node_id, trimmed);
-      await api.syncPeer(peer.node_id).catch(() => {});
       await store.refreshPeers();
       store.toast("Address updated & synced", "success", 2200);
     } catch (e) {

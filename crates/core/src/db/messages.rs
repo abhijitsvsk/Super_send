@@ -131,18 +131,38 @@ pub fn classify_kind(body: &str, attachments: &[AttachmentRecord]) -> String {
 }
 
 impl Database {
-    /// Atomically allocates the next monotonic `seq` for `msg.sender_id` and inserts
+    /// Atomically allocates the next strictly monotonic `seq` for `msg.sender_id` and inserts
     /// the message + attachments + FTS5 index inside ONE SQLite transaction.
-    /// Prevents concurrent-send `seq` collisions and silent dropped messages.
+    /// Persists `last_sent_seq:{sender_id}` in `settings` (never decremented on delete) so
+    /// deleting the latest outgoing message can never reuse a `seq` and cause silent drops.
     pub async fn insert_outgoing_message(&self, msg: &mut MessageRecord) -> Result<()> {
         let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let (next_seq,): (i64,) = sqlx::query_as(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE sender_id = ?",
+        let seq_key = format!("last_sent_seq:{}", msg.sender_id);
+        let stored: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+                .bind(&seq_key)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let stored_last = stored
+            .and_then(|(v,)| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let (max_seq_i64,): (i64,) = sqlx::query_as(
+            "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE sender_id = ?",
         )
         .bind(&msg.sender_id)
         .fetch_one(&mut *tx)
         .await?;
-        msg.seq = next_seq.max(1) as u64;
+        let max_seq = max_seq_i64.max(0) as u64;
+        let next_seq = stored_last.max(max_seq).saturating_add(1).max(1);
+        sqlx::query(
+            "INSERT INTO settings (key, value) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(&seq_key)
+        .bind(next_seq.to_string())
+        .execute(&mut *tx)
+        .await?;
+        msg.seq = next_seq;
 
         let urls_json = serde_json::to_string(&msg.extracted_urls)?;
         sqlx::query(

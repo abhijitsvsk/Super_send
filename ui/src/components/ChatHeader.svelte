@@ -23,12 +23,16 @@
     if (!peer) return;
     try {
       await api.pokeDiscovery().catch(() => {});
-      await api.syncPeer(peer.node_id);
+      const res = await api.syncPeer(peer.node_id);
       await store.loadMessages();
-      await store.refreshPeerStatuses();
-      store.toast(`Synced with ${peer.display_name}`, "success", 2000);
+      await store.refreshPeerStatuses(true);
+      store.toast(
+        `Sent ${res.sent} · Received ${res.received}`,
+        "success",
+        2400,
+      );
     } catch {
-      await store.refreshPeerStatuses();
+      await store.refreshPeerStatuses(true);
       store.toast(`${peer.display_name} is offline — queued items will send automatically`, "info", 3200);
     }
   }

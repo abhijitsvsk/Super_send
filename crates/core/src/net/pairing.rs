@@ -1,4 +1,5 @@
 use crate::error::{InboxError, Result};
+use crate::net::hotspot::is_local_ip;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::Utc;
@@ -8,6 +9,7 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 
 pub const PAIRING_TTL_SECONDS: i64 = 10 * 60;
+pub const MAX_PAIRING_DIRECT_ADDRS: usize = 16;
 
 /// Compact one-time pairing payload encoded into a QR code or pasteable text code.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,7 +56,7 @@ impl PairingTicket {
         let bytes = URL_SAFE_NO_PAD
             .decode(payload)
             .map_err(|e| InboxError::Pairing(format!("invalid base64: {e}")))?;
-        let ticket: Self = serde_json::from_slice(&bytes)?;
+        let mut ticket: Self = serde_json::from_slice(&bytes)?;
         if ticket.version != 1 {
             return Err(InboxError::Pairing(format!(
                 "unsupported pairing ticket version {}",
@@ -64,6 +66,10 @@ impl PairingTicket {
         if Utc::now().timestamp() > ticket.expires_at {
             return Err(InboxError::Pairing("pairing ticket expired".into()));
         }
+        ticket
+            .direct_addrs
+            .retain(|sa| sa.port() > 0 && is_local_ip(&sa.ip()));
+        ticket.direct_addrs.truncate(MAX_PAIRING_DIRECT_ADDRS);
         Ok(ticket)
     }
 
@@ -135,5 +141,24 @@ mod tests {
             derive_sas_code(k1.public(), k2.public(), &nonce),
             derive_sas_code(k2.public(), k1.public(), &nonce)
         );
+    }
+
+    #[test]
+    fn decode_filters_non_local_ips_and_caps_count() {
+        let k1 = SecretKey::generate();
+        let mut addrs: Vec<SocketAddr> = (1..=25u16)
+            .map(|i| SocketAddr::from(([192, 168, 1, i as u8], 42000)))
+            .collect();
+        addrs.insert(0, "8.8.8.8:42000".parse().unwrap());
+        addrs.insert(1, "1.1.1.1:42000".parse().unwrap());
+        addrs.insert(2, "192.168.1.99:0".parse().unwrap());
+        let ticket = PairingTicket::create(k1.public(), "Laptop", "windows", addrs);
+        let encoded = ticket.encode().unwrap();
+        let decoded = PairingTicket::decode(&encoded).unwrap();
+        assert_eq!(decoded.direct_addrs.len(), MAX_PAIRING_DIRECT_ADDRS);
+        assert!(decoded
+            .direct_addrs
+            .iter()
+            .all(|sa| sa.port() > 0 && is_local_ip(&sa.ip())));
     }
 }

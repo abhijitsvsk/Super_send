@@ -8,9 +8,19 @@ pub const MAX_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum InboxEvent {
+    PairingApprovalRequired {
+        request_id: String,
+        node_id: String,
+        display_name: String,
+        device_kind: String,
+        sas: String,
+        expires_in_secs: u64,
+    },
     PeerPaired {
         node_id: String,
         display_name: String,
+        #[serde(default)]
+        sas: Option<String>,
     },
     PeerOnline {
         node_id: String,

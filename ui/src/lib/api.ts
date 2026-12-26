@@ -23,6 +23,7 @@ import type {
   SharedItem,
   StorageSettings,
   StorageStats,
+  SyncResult,
 } from "./types";
 
 const tauriApi = {
@@ -36,6 +37,8 @@ const tauriApi = {
   diagnosePeer: (peerId: string) => invoke<PeerDiagnostics>("diagnose_peer", { peerId }),
   getPairingTicket: () => invoke<string>("get_pairing_ticket"),
   pairWithTicket: (ticket: string) => invoke<PairResult>("pair_with_ticket", { ticket }),
+  respondPairingApproval: (requestId: string, approved: boolean) =>
+    invoke<boolean>("respond_pairing_approval", { requestId, approved }),
   listPeers: () => invoke<PeerRecord[]>("list_peers"),
   listMessagesTab: (peerId: string, tab: FilterTab, limit = 200) =>
     invoke<MessageRecord[]>("list_messages_tab", { peerId, tab, limit }),
@@ -46,7 +49,7 @@ const tauriApi = {
     invoke<MessageRecord>("send_text", { peerId, body, replyToId: replyToId ?? null }),
   sendFile: (peerId: string, filePath: string, caption = "") =>
     invoke<MessageRecord>("send_file", { peerId, filePath, caption }),
-  syncPeer: (peerId: string) => invoke<void>("sync_peer", { peerId }),
+  syncPeer: (peerId: string) => invoke<SyncResult>("sync_peer", { peerId }),
   setPeerAddr: (peerId: string, addr: string) => invoke<void>("set_peer_addr", { peerId, addr }),
   downloadAttachment: (peerId: string, attachment: AttachmentRecord) =>
     invoke<string>("download_attachment", { peerId, attachment }),

@@ -3537,6 +3537,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "ulid",
 ]
 
 [[package]]
@@ -3554,6 +3555,7 @@ dependencies = [
  "iroh-blobs",
  "iroh-mdns-address-lookup",
  "keyring",
+ "libc",
  "mime_guess",
  "noq-proto",
  "rand 0.8.8",

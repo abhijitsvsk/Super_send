@@ -44,10 +44,21 @@ fn load_or_create_secret_key_for(
     if let Ok(entry) = keyring::Entry::new(service, account) {
         if let Ok(hex_key) = entry.get_password() {
             if let Ok(bytes) = decode_key_hex(&hex_key) {
+                // Clean up any leftover plaintext fallback key that matches the keyring key.
+                if fallback_path.exists() {
+                    if let Ok(Some(legacy)) = load_fallback_key(fallback_path) {
+                        if legacy.to_bytes() == bytes {
+                            if let Err(err) = fs::remove_file(fallback_path) {
+                                tracing::warn!(%err, "failed to delete migrated plaintext key file");
+                            }
+                        }
+                    }
+                }
                 return Ok((SecretKey::from_bytes(&bytes), true));
             }
         }
         // Try migrating an existing fallback file if present, otherwise generate new.
+        let had_fallback = fallback_path.exists();
         let key = load_fallback_key(fallback_path)?.unwrap_or_else(SecretKey::generate);
         let hex_key = hex::encode(key.to_bytes());
         if entry.set_password(&hex_key).is_ok() {
@@ -55,6 +66,12 @@ fn load_or_create_secret_key_for(
             // (prevents silent key loss if a platform backend is unavailable/ephemeral).
             if let Ok(roundtrip) = entry.get_password() {
                 if roundtrip.trim().eq_ignore_ascii_case(&hex_key) {
+                    if had_fallback {
+                        match fs::remove_file(fallback_path) {
+                            Ok(()) => tracing::info!("removed legacy plaintext device.key after verified keyring migration"),
+                            Err(err) => tracing::warn!(%err, "failed to delete legacy plaintext device.key after keyring migration"),
+                        }
+                    }
                     return Ok((key, true));
                 }
             }
@@ -160,6 +177,29 @@ mod tests {
         assert_eq!(used_keyring_1, used_keyring_2);
         #[cfg(target_os = "windows")]
         assert!(used_keyring_1, "Windows must persist identity key in Windows Credential Manager");
+
+        if let Ok(entry) = keyring::Entry::new(&svc, acc) {
+            let _ = entry.delete_credential();
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn os_keyring_migration_deletes_legacy_plaintext_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("device.key");
+        let original = load_or_create_file_key(&p).unwrap();
+        assert!(p.exists());
+        let svc = format!("dev.localinbox.test.mig.{}", ulid::Ulid::new());
+        let acc = "identity-mig";
+
+        let (k1, used_keyring) = load_or_create_secret_key_for(&svc, acc, &p).unwrap();
+        assert_eq!(k1.to_bytes(), original.to_bytes());
+        if used_keyring {
+            assert!(!p.exists(), "legacy plaintext device.key must be deleted after verified keyring migration");
+            let (k2, _) = load_or_create_secret_key_for(&svc, acc, &p).unwrap();
+            assert_eq!(k2.to_bytes(), original.to_bytes());
+        }
 
         if let Ok(entry) = keyring::Entry::new(&svc, acc) {
             let _ = entry.delete_credential();

@@ -9,6 +9,7 @@ import type {
   FilterTab,
   InboxEvent,
   MessageRecord,
+  PairingApprovalRequest,
   PeerChatSummary,
   PeerRecord,
   PendingUpdateOffer,
@@ -38,6 +39,14 @@ function loadInitialCollapsed(): boolean {
     return localStorage.getItem(SIDEBAR_KEY) === "1";
   } catch {
     return false;
+  }
+}
+
+function safeDecodeFilename(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
   }
 }
 
@@ -88,6 +97,9 @@ class AppStore {
   pairingOpen = $state(false);
   settingsOpen = $state(false);
   profilePeerId = $state<string | null>(null);
+  pendingPairingApproval = $state<PairingApprovalRequest | null>(null);
+  lastPairedSas = $state<{ node_id: string; name: string; sas: string; at: number } | null>(null);
+  pairingTicketInvalidatedAt = $state(0);
 
   openPeerProfile(peerId: string) {
     this.settingsOpen = false;
@@ -102,6 +114,9 @@ class AppStore {
   private nextToastId = 1;
   private searchTimer: ReturnType<typeof setTimeout> | null = null;
   private onlineTimer: ReturnType<typeof setInterval> | null = null;
+  private approvalTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastVisibilityRefreshAt = 0;
+  private offlineBackoffByPeer: Record<string, { fails: number; nextCheckAt: number }> = {};
   private unlisteners: Array<() => void> = [];
 
   get isAndroid(): boolean {
@@ -207,7 +222,13 @@ class AppStore {
     };
     window.addEventListener("focus", recheckInstallPerm);
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") recheckInstallPerm();
+      if (document.visibilityState === "visible") {
+        recheckInstallPerm();
+        if (this.ready && Date.now() - this.lastVisibilityRefreshAt > 15000) {
+          this.lastVisibilityRefreshAt = Date.now();
+          void this.refreshPeerStatuses(true);
+        }
+      }
     });
 
     try {
@@ -225,6 +246,26 @@ class AppStore {
     this.unlisteners = [];
     if (this.onlineTimer) clearInterval(this.onlineTimer);
     if (this.searchTimer) clearTimeout(this.searchTimer);
+    if (this.approvalTimer) clearTimeout(this.approvalTimer);
+  }
+
+  async respondPairingApproval(approved: boolean) {
+    const req = this.pendingPairingApproval;
+    if (!req) return;
+    if (this.approvalTimer) {
+      clearTimeout(this.approvalTimer);
+      this.approvalTimer = null;
+    }
+    this.pendingPairingApproval = null;
+    try {
+      await api.respondPairingApproval(req.request_id, approved);
+      if (!approved) {
+        this.pairingTicketInvalidatedAt += 1;
+        this.toast(`Rejected pairing from ${req.display_name}`, "info", 2400);
+      }
+    } catch (e) {
+      this.toast(`Pairing response failed: ${String(e)}`, "error", 3500);
+    }
   }
 
   private async hydrateAfterReady() {
@@ -297,6 +338,7 @@ class AppStore {
 
       if (this.onlineTimer) clearInterval(this.onlineTimer);
       this.onlineTimer = setInterval(() => {
+        if (document.visibilityState === "hidden") return;
         void this.refreshPeerStatuses();
       }, 20000);
     } catch (e) {
@@ -370,15 +412,30 @@ class AppStore {
     }
   }
 
-  async refreshPeerStatuses() {
+  async refreshPeerStatuses(force = false) {
+    const now = Date.now();
     const list = [...this.peers];
     await Promise.all(
       list.map(async (p) => {
+        const entry = this.offlineBackoffByPeer[p.node_id];
+        if (!force && entry && now < entry.nextCheckAt) {
+          return;
+        }
         try {
           const online = await api.isPeerOnline(p.node_id);
           this.onlineMap = { ...this.onlineMap, [p.node_id]: online };
+          if (online) {
+            delete this.offlineBackoffByPeer[p.node_id];
+          } else {
+            const fails = (entry?.fails ?? 0) + 1;
+            const delayMs = Math.min(20000 * 2 ** (fails - 1), 120000);
+            this.offlineBackoffByPeer[p.node_id] = { fails, nextCheckAt: now + delayMs };
+          }
         } catch {
           this.onlineMap = { ...this.onlineMap, [p.node_id]: false };
+          const fails = (entry?.fails ?? 0) + 1;
+          const delayMs = Math.min(20000 * 2 ** (fails - 1), 120000);
+          this.offlineBackoffByPeer[p.node_id] = { fails, nextCheckAt: now + delayMs };
         }
       }),
     );
@@ -458,7 +515,7 @@ class AppStore {
       existing.add(rawPath);
       const parts = rawPath.split(/[\\/]/);
       const rawName = parts[parts.length - 1] || rawPath;
-      const name = rawPath.startsWith("content://") ? "Selected file" : decodeURIComponent(rawName);
+      const name = rawPath.startsWith("content://") ? "Selected file" : safeDecodeFilename(rawName);
       additions.push({ path: rawPath, name, previewUrl: previewUrls[rawPath] });
     }
     if (additions.length > 0) {
@@ -652,15 +709,53 @@ class AppStore {
 
   private async handleInboxEvent(ev: InboxEvent) {
     switch (ev.event) {
+      case "pairing_approval_required": {
+        if (this.approvalTimer) clearTimeout(this.approvalTimer);
+        const ttlMs = Math.max(5, ev.expires_in_secs) * 1000;
+        this.pendingPairingApproval = {
+          request_id: ev.request_id,
+          node_id: ev.node_id,
+          display_name: ev.display_name,
+          device_kind: ev.device_kind,
+          sas: ev.sas,
+          expires_at: Date.now() + ttlMs,
+        };
+        this.approvalTimer = setTimeout(() => {
+          if (this.pendingPairingApproval?.request_id === ev.request_id) {
+            this.pendingPairingApproval = null;
+            this.pairingTicketInvalidatedAt += 1;
+          }
+          this.approvalTimer = null;
+        }, ttlMs);
+        break;
+      }
       case "peer_paired": {
         const nextRepair = { ...this.repairNeededByPeer };
         delete nextRepair[ev.node_id];
         this.repairNeededByPeer = nextRepair;
+        delete this.offlineBackoffByPeer[ev.node_id];
+        if (this.pendingPairingApproval?.node_id === ev.node_id) {
+          if (this.approvalTimer) {
+            clearTimeout(this.approvalTimer);
+            this.approvalTimer = null;
+          }
+          this.pendingPairingApproval = null;
+        }
+        if (ev.sas) {
+          this.lastPairedSas = {
+            node_id: ev.node_id,
+            name: ev.display_name,
+            sas: ev.sas,
+            at: Date.now(),
+          };
+        }
+        this.pairingTicketInvalidatedAt += 1;
         this.toast(`Paired with ${ev.display_name}`, "success");
         await this.refreshPeers();
         break;
       }
       case "peer_online":
+        delete this.offlineBackoffByPeer[ev.node_id];
         this.onlineMap = { ...this.onlineMap, [ev.node_id]: true };
         break;
       case "peer_needs_repair":
@@ -672,6 +767,8 @@ class AppStore {
         this.toast(`${ev.peer_name} needs re-pairing`, "error", 4500);
         break;
       case "message_received":
+        delete this.offlineBackoffByPeer[ev.peer_id];
+        this.onlineMap = { ...this.onlineMap, [ev.peer_id]: true };
         if (ev.peer_id === this.activePeerId) {
           await this.loadMessages();
         } else {
@@ -683,7 +780,6 @@ class AppStore {
           this.toast(`New message from ${p?.display_name ?? "paired device"}`, "info", 2600);
         }
         void this.refreshSummaries();
-        void this.refreshPeers();
         break;
       case "message_delivered":
         if (ev.peer_id === this.activePeerId) {
@@ -710,7 +806,7 @@ class AppStore {
         const next = { ...this.transfers };
         delete next[ev.attachment_id];
         this.transfers = next;
-        if (ev.local_path) {
+        if (ev.local_path && !ev.attachment_id.startsWith("update:")) {
           await this.loadMessages();
           this.toast(`Transfer complete (${ev.avg_mbps.toFixed(1)} Mbps)`, "success", 2400);
         }

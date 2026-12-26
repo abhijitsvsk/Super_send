@@ -37,6 +37,11 @@ impl BlobAccessController {
         let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
         map.retain(|(p, _), _| p != peer);
     }
+
+    pub fn revoke_hash(&self, hash: &Hash) {
+        let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        map.retain(|(_, h), _| h != hash);
+    }
 }
 
 #[cfg(test)]
@@ -56,5 +61,26 @@ mod tests {
         assert!(ctrl.is_authorized(&p1, &h1));
         assert!(!ctrl.is_authorized(&p1, &h2));
         assert!(!ctrl.is_authorized(&p2, &h1));
+    }
+
+    #[test]
+    fn revoke_peer_and_revoke_hash_clear_grants() {
+        let ctrl = BlobAccessController::default();
+        let p1 = SecretKey::generate().public();
+        let p2 = SecretKey::generate().public();
+        let h1 = Hash::new(b"file-a");
+        let h2 = Hash::new(b"file-b");
+
+        ctrl.authorize_peer(p1, h1);
+        ctrl.authorize_peer(p1, h2);
+        ctrl.authorize_peer(p2, h1);
+
+        ctrl.revoke_hash(&h1);
+        assert!(!ctrl.is_authorized(&p1, &h1));
+        assert!(!ctrl.is_authorized(&p2, &h1));
+        assert!(ctrl.is_authorized(&p1, &h2));
+
+        ctrl.revoke_peer(&p1);
+        assert!(!ctrl.is_authorized(&p1, &h2));
     }
 }

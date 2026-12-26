@@ -118,13 +118,23 @@ impl Database {
 
     /// Returns the next monotonic sequence number for messages sent by `sender_id`.
     pub async fn next_seq(&self, sender_id: &str) -> Result<u64> {
+        let key = format!("last_sent_seq:{sender_id}");
+        let stored: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM settings WHERE key = ?")
+                .bind(&key)
+                .fetch_optional(&self.pool)
+                .await?;
+        let stored_last = stored
+            .and_then(|(v,)| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
         let row: (i64,) = sqlx::query_as(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE sender_id = ?",
+            "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE sender_id = ?",
         )
         .bind(sender_id)
         .fetch_one(&self.pool)
         .await?;
-        Ok(row.0.max(1) as u64)
+        let max_seq = row.0.max(0) as u64;
+        Ok(stored_last.max(max_seq).saturating_add(1).max(1))
     }
 
     pub async fn close(&self) {
@@ -310,5 +320,83 @@ mod tests {
             db.get_peer("p1").await.unwrap().unwrap().display_name,
             "Pixel Phone"
         );
+    }
+
+    #[tokio::test]
+    async fn deleting_latest_outgoing_message_never_reuses_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("seq.db");
+        let db = Database::open(&db_path).await.unwrap();
+
+        let mk = |id: &str| MessageRecord {
+            id: id.into(),
+            peer_id: "phone".into(),
+            sender_id: "laptop".into(),
+            seq: 0,
+            kind: "text".into(),
+            body: id.into(),
+            reply_to_id: None,
+            extracted_urls: vec![],
+            created_at: 100,
+            delivery_state: "queued".into(),
+            attachments: vec![],
+        };
+
+        let mut m1 = mk("m1");
+        db.insert_outgoing_message(&mut m1).await.unwrap();
+        assert_eq!(m1.seq, 1);
+
+        // Delete the latest outgoing message (#1).
+        db.delete_message("m1").await.unwrap();
+        assert_eq!(db.next_seq("laptop").await.unwrap(), 2);
+
+        // Reopen DB to ensure persistence across restarts.
+        db.close().await;
+        let db = Database::open(&db_path).await.unwrap();
+
+        let mut m2 = mk("m2");
+        db.insert_outgoing_message(&mut m2).await.unwrap();
+        assert_eq!(m2.seq, 2, "seq must NEVER be reused after delete");
+
+        let mut m3 = mk("m3");
+        db.insert_outgoing_message(&mut m3).await.unwrap();
+        assert_eq!(m3.seq, 3);
+    }
+
+    #[tokio::test]
+    async fn contiguous_cursor_sync_never_skips_out_of_order_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("cursor.db")).await.unwrap();
+        db.upsert_paired_peer("phone", "Phone", "android", &[])
+            .await
+            .unwrap();
+
+        let mk = |seq: u64| MessageRecord {
+            id: format!("in-{seq}"),
+            peer_id: "phone".into(),
+            sender_id: "phone".into(),
+            seq,
+            kind: "text".into(),
+            body: format!("msg {seq}"),
+            reply_to_id: None,
+            extracted_urls: vec![],
+            created_at: seq as i64,
+            delivery_state: "delivered".into(),
+            attachments: vec![],
+        };
+
+        // #2 and #3 arrive before #1: cursor MUST stay at 0.
+        db.insert_message(&mk(2)).await.unwrap();
+        assert_eq!(db.advance_peer_sync_seq_contiguous("phone").await.unwrap(), 0);
+        assert_eq!(db.get_peer("phone").await.unwrap().unwrap().last_sync_seq, 0);
+
+        db.insert_message(&mk(3)).await.unwrap();
+        assert_eq!(db.advance_peer_sync_seq_contiguous("phone").await.unwrap(), 0);
+        assert_eq!(db.get_peer("phone").await.unwrap().unwrap().last_sync_seq, 0);
+
+        // Once #1 arrives, cursor jumps cleanly across the filled gap to 3.
+        db.insert_message(&mk(1)).await.unwrap();
+        assert_eq!(db.advance_peer_sync_seq_contiguous("phone").await.unwrap(), 3);
+        assert_eq!(db.get_peer("phone").await.unwrap().unwrap().last_sync_seq, 3);
     }
 }

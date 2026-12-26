@@ -98,7 +98,16 @@ export interface PeerDiagnostics {
 }
 
 export type InboxEvent =
-  | { event: "peer_paired"; node_id: string; display_name: string }
+  | {
+      event: "pairing_approval_required";
+      request_id: string;
+      node_id: string;
+      display_name: string;
+      device_kind: string;
+      sas: string;
+      expires_in_secs: number;
+    }
+  | { event: "peer_paired"; node_id: string; display_name: string; sas?: string | null }
   | { event: "peer_online"; node_id: string; display_name: string }
   | { event: "peer_needs_repair"; peer_id: string; peer_name: string; reason: string }
   | { event: "message_received"; message_id: string; peer_id: string; kind: string }
@@ -127,6 +136,20 @@ export interface ToastItem {
 export interface PairResult {
   peer: PeerRecord;
   sas: string;
+}
+
+export interface SyncResult {
+  sent: number;
+  received: number;
+}
+
+export interface PairingApprovalRequest {
+  request_id: string;
+  node_id: string;
+  display_name: string;
+  device_kind: string;
+  sas: string;
+  expires_at: number;
 }
 
 export interface StorageSettings {

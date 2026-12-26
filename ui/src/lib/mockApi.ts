@@ -247,6 +247,7 @@ export const mockApi = {
     peer: MOCK_PEERS[0],
     sas: "482-915",
   }),
+  respondPairingApproval: async () => true,
   listPeers: async () => MOCK_PEERS,
   listMessagesTab: async (peerId: string, tab: FilterTab) =>
     filterTab(
@@ -315,7 +316,7 @@ export const mockApi = {
     mockMessages = [...mockMessages, msg];
     return msg;
   },
-  syncPeer: async () => {},
+  syncPeer: async () => ({ sent: 0, received: 0 }),
   setPeerAddr: async () => {},
   downloadAttachment: async (_peerId: string, att: AttachmentRecord) =>
     `C:/Downloads/SuperSend/${att.file_name}`,

@@ -385,3 +385,126 @@ async fn security_rejection_matrix() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn sync_flushes_queued_and_returns_counts_with_deleted_seq_gap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = InboxService::start_with_file_key(
+        base_cfg(tmp.path(), "sync-a", None, None),
+        &tmp.path().join("sync-a.key"),
+    )
+    .await
+    .unwrap();
+    let b_cfg = base_cfg(tmp.path(), "sync-b", None, None);
+    let b_key = tmp.path().join("sync-b.key");
+    let b = InboxService::start_with_file_key(b_cfg.clone(), &b_key)
+        .await
+        .unwrap();
+
+    let (_, ticket) = b.create_pairing_ticket().unwrap();
+    let (peer_b, _) = a.pair_with_ticket(&ticket).await.unwrap();
+    let a_id = a.node_id().to_string();
+
+    // Stop B so messages sent by A stay queued.
+    b.shutdown().await.unwrap();
+
+    let m1 = a.send_text_message(&peer_b.node_id, "deleted before sync", None).await.unwrap();
+    let m2 = a.send_text_message(&peer_b.node_id, "survives gap", None).await.unwrap();
+    assert_eq!(m1.seq, 1);
+    assert_eq!(m2.seq, 2);
+    // Delete m1 before B ever sees it; m3 MUST get seq=3 (never reuse seq=1 or 2).
+    a.delete_message(&m1.id).await.unwrap();
+    let m3 = a.send_text_message(&peer_b.node_id, "after delete", None).await.unwrap();
+    assert_eq!(m3.seq, 3);
+
+    // Restart B on its persisted identity and DB, then let A sync.
+    let b2 = InboxService::start_with_file_key(b_cfg, &b_key)
+        .await
+        .unwrap();
+    let b_addrs = b2.local_addrs();
+    a.update_peer_addr(&peer_b.node_id, b_addrs[0]).await.ok();
+
+    let got_on_b = b2.db().list_messages(&a_id, None, 20).await.unwrap();
+    assert!(got_on_b.iter().any(|m| m.id == m2.id));
+    assert!(got_on_b.iter().any(|m| m.id == m3.id));
+    // Sync from B to A to confirm B advances past deleted seq=1 after clean EOF CursorSyncRequest.
+    let _ = b2.sync_with_peer(&a_id).await.unwrap();
+    assert_eq!(b2.db().get_peer(&a_id).await.unwrap().unwrap().last_sync_seq, 3);
+
+    // Stage a queued message on A via raw DB insert and verify sync_with_peer flushes and reports sent=1.
+    let mut queued = local_inbox_core::db::messages::MessageRecord {
+        id: "manual-q-1".into(),
+        peer_id: peer_b.node_id.clone(),
+        sender_id: a_id.clone(),
+        seq: 0,
+        kind: "text".into(),
+        body: "manual flush test".into(),
+        reply_to_id: None,
+        extracted_urls: vec![],
+        created_at: chrono::Utc::now().timestamp_millis(),
+        delivery_state: "queued".into(),
+        attachments: vec![],
+    };
+    a.db().insert_outgoing_message(&mut queued).await.unwrap();
+    assert_eq!(queued.seq, 4);
+    let res = a.sync_with_peer(&peer_b.node_id).await.unwrap();
+    assert_eq!(res.sent, 1);
+
+    a.shutdown().await.unwrap();
+    b2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn blob_access_cache_hit_rejected_after_out_of_band_unpair() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = InboxService::start_with_file_key(
+        base_cfg(tmp.path(), "oob-a", None, None),
+        &tmp.path().join("oob-a.key"),
+    )
+    .await
+    .unwrap();
+    let mut b_cfg = base_cfg(tmp.path(), "oob-b", None, None);
+    b_cfg.auto_accept_paired = false;
+    let b = InboxService::start_with_file_key(
+        b_cfg,
+        &tmp.path().join("oob-b.key"),
+    )
+    .await
+    .unwrap();
+
+    let (_, ticket) = b.create_pairing_ticket().unwrap();
+    let (peer_b, _) = a.pair_with_ticket(&ticket).await.unwrap();
+    let a_id = a.node_id().to_string();
+
+    let secret_file = tmp.path().join("secret-oob.bin");
+    std::fs::write(&secret_file, vec![0x5Au8; 64 * 1024]).unwrap();
+
+    // A sends file to B, populating A's in-memory blob_access cache.
+    let msg = a.send_file_message(&peer_b.node_id, &secret_file, "oob").await.unwrap();
+    let att = msg.attachments[0].clone();
+
+    // Wait for B to receive the message metadata so B tries to pull the blob.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let msgs = b.db().list_messages(&a_id, None, 10).await.unwrap();
+        if msgs.iter().any(|m| m.id == msg.id) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "B never received file metadata");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Simulate out-of-band unpair directly in A's SQLite WITHOUT calling revoke_peer().
+    a.db().unpair_peer(&peer_b.node_id).await.unwrap();
+    assert!(!a.db().is_peer_trusted(&peer_b.node_id).await.unwrap());
+
+    // B attempts a real QUIC iroh-blobs Get download; AuthorizedBlobsHandler::accept MUST reject.
+    let dl_res = b.download_attachment(&a_id, &att).await;
+    assert!(
+        dl_res.is_err(),
+        "expected untrusted peer download to be rejected even with warm blob_access cache, got {dl_res:?}"
+    );
+
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}

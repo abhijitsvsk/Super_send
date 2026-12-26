@@ -278,10 +278,17 @@ async fn rename_peer(
 #[tauri::command]
 async fn unpair_peer(state: State<'_, AppState>, peer_id: String) -> Result<(), String> {
     let svc = require_service(&state).await?;
-    svc.db()
-        .unpair_peer(&peer_id)
-        .await
-        .map_err(|e| e.to_string())
+    svc.unpair_peer(&peer_id).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn respond_pairing_approval(
+    state: State<'_, AppState>,
+    request_id: String,
+    approved: bool,
+) -> Result<bool, String> {
+    let svc = require_service(&state).await?;
+    Ok(svc.respond_pairing_approval(&request_id, approved))
 }
 
 #[tauri::command]
@@ -416,7 +423,10 @@ async fn send_file(
 }
 
 #[tauri::command]
-async fn sync_peer(state: State<'_, AppState>, peer_id: String) -> Result<(), String> {
+async fn sync_peer(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<local_inbox_core::transfer::service::SyncResult, String> {
     let svc = require_service(&state).await?;
     svc.sync_with_peer(&peer_id).await.map_err(|e| e.to_string())
 }
@@ -534,11 +544,7 @@ async fn stage_pasted_image(
     };
     let dir = svc.config().data_dir.join("pasted_tmp");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let path = dir.join(format!("paste-{stamp}.{ext}"));
+    let path = dir.join(format!("paste-{}.{ext}", ulid::Ulid::new()));
     std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().to_string())
 }
@@ -893,7 +899,16 @@ async fn open_received_file(
     }
     #[cfg(target_os = "android")]
     {
-        if !trimmed.starts_with("content://") {
+        if trimmed.starts_with("content://") {
+            let allowed = svc
+                .db()
+                .has_attachment_path(trimmed)
+                .await
+                .unwrap_or(false);
+            if !allowed {
+                return Err("Refusing to open unregistered content URI".to_string());
+            }
+        } else {
             verify_allowed_local_path(&svc, trimmed).await?;
         }
         let bridge = app
@@ -1270,6 +1285,7 @@ pub fn run() {
                     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
                     let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
                     let quit_flag = app_state.is_quitting.clone();
+                    let quit_state = app_state.clone();
                     let mut tray_builder = TrayIconBuilder::new()
                         .tooltip("Super Send")
                         .menu(&menu)
@@ -1283,7 +1299,19 @@ pub fn run() {
                             }
                             "quit" => {
                                 quit_flag.store(true, Ordering::SeqCst);
-                                app_h.exit(0);
+                                let app_exit = app_h.clone();
+                                let state_exit = quit_state.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let maybe_svc = state_exit.service.write().await.take();
+                                    if let Some(svc) = maybe_svc {
+                                        let _ = tokio::time::timeout(
+                                            std::time::Duration::from_secs(3),
+                                            svc.shutdown(),
+                                        )
+                                        .await;
+                                    }
+                                    app_exit.exit(0);
+                                });
                             }
                             _ => {}
                         })
@@ -1319,6 +1347,7 @@ pub fn run() {
             };
             let mut cfg = CoreConfig::default_for(device_name);
             cfg.listen_port = local_inbox_core::config::DEFAULT_LISTEN_PORT;
+            cfg.require_pairing_approval = true;
             if let Ok(app_dir) = app.path().app_local_data_dir() {
                 cfg.data_dir = app_dir;
             }
@@ -1544,10 +1573,11 @@ pub fn run() {
                                             .await;
                                     }
                                     InboxEvent::TransferCompleted {
+                                        attachment_id,
                                         local_path,
                                         avg_mbps,
                                         ..
-                                    } if !local_path.is_empty() => {
+                                    } if !local_path.is_empty() && !attachment_id.starts_with("update:") => {
                                         let name = Path::new(local_path)
                                             .file_name()
                                             .map(|n| n.to_string_lossy().to_string())
@@ -1597,8 +1627,11 @@ pub fn run() {
                                                 .show();
                                         }
                                         InboxEvent::TransferCompleted {
-                                            local_path, avg_mbps, ..
-                                        } if !local_path.is_empty() => {
+                                            attachment_id,
+                                            local_path,
+                                            avg_mbps,
+                                            ..
+                                        } if !local_path.is_empty() && !attachment_id.starts_with("update:") => {
                                             let name = Path::new(local_path)
                                                 .file_name()
                                                 .map(|n| n.to_string_lossy().to_string())
@@ -1649,6 +1682,7 @@ pub fn run() {
             rename_device,
             rename_peer,
             unpair_peer,
+            respond_pairing_approval,
             is_peer_online,
             poke_discovery,
             diagnose_peer,

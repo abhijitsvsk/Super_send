@@ -106,6 +106,15 @@ pub fn is_shared_incoming_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns `true` when `path` is directly inside the temporary `pasted_tmp/` staging directory.
+pub fn is_pasted_tmp_path(path: &Path) -> bool {
+    path.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|n| n == "pasted_tmp")
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
