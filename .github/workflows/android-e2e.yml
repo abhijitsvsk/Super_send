@@ -84,6 +84,39 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
+      - name: Prepare Maestro emulator runner script
+        run: |
+          cat <<'EOF' > /tmp/run-maestro.sh
+          set -euo pipefail
+          curl -Ls "https://get.maestro.mobile.dev" | bash
+          export PATH="$PATH:$HOME/.maestro/bin"
+          APK="src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk"
+          adb install -r "$APK"
+          adb shell pm grant dev.localinbox.app android.permission.CAMERA || true
+          adb shell pm grant dev.localinbox.app android.permission.POST_NOTIFICATIONS || true
+          adb logcat -c
+          mkdir -p maestro-artifacts
+          echo "Fresh-state ACTION_SEND deferral check (must not be blocked by onboarding)"
+          adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT "https://example.com/ci-share-cold" dev.localinbox.app/.MainActivity
+          sleep 3
+          adb shell pm clear dev.localinbox.app
+          adb shell pm grant dev.localinbox.app android.permission.CAMERA || true
+          adb shell pm grant dev.localinbox.app android.permission.POST_NOTIFICATIONS || true
+          maestro test tests/maestro/00_onboarding_skip.yaml tests/maestro/smoke_test.yaml tests/maestro/02_settings_and_theme.yaml tests/maestro/03_qr_scanner_r8_check.yaml --test-output-dir maestro-artifacts
+          adb shell am force-stop dev.localinbox.app
+          adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT "https://example.com/ci-share" dev.localinbox.app/.MainActivity
+          sleep 3
+          adb logcat -d -v time > maestro-artifacts/r8_logcat.txt
+          if grep -E "(FATAL EXCEPTION|ClassNotFoundException|NoSuchMethodError|ForegroundServiceDidNotStartInTimeException|ANR in dev\.localinbox\.app)" maestro-artifacts/r8_logcat.txt | grep -E "(localinbox|barcodescanner|mlkit|tauri|FATAL|ANR)"; then
+            echo "R8 LOGCAT CRASH GATE FAILED"
+            exit 1
+          fi
+          echo "Two-APK in-place upgrade smoke (re-install check)"
+          adb install -r "$APK"
+          maestro test tests/maestro/smoke_test.yaml --test-output-dir maestro-artifacts/post-upgrade
+          EOF
+          chmod +x /tmp/run-maestro.sh
+
       - name: Run Maestro flows & strict R8 logcat crash gate on Android emulator
         uses: ReactiveCircus/android-emulator-runner@v2
         with:
@@ -92,34 +125,7 @@ jobs:
           arch: x86_64
           profile: pixel_6
           disable-animations: true
-          script: |
-            set -euo pipefail
-            curl -Ls "https://get.maestro.mobile.dev" | bash
-            export PATH="$PATH:$HOME/.maestro/bin"
-            APK="src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk"
-            adb install -r "$APK"
-            adb shell pm grant dev.localinbox.app android.permission.CAMERA || true
-            adb shell pm grant dev.localinbox.app android.permission.POST_NOTIFICATIONS || true
-            adb logcat -c
-            mkdir -p maestro-artifacts
-            echo "Fresh-state ACTION_SEND deferral check (must not be blocked by onboarding)"
-            adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT "https://example.com/ci-share-cold" dev.localinbox.app/.MainActivity
-            sleep 3
-            adb shell pm clear dev.localinbox.app
-            adb shell pm grant dev.localinbox.app android.permission.CAMERA || true
-            adb shell pm grant dev.localinbox.app android.permission.POST_NOTIFICATIONS || true
-            maestro test tests/maestro/00_onboarding_skip.yaml tests/maestro/smoke_test.yaml tests/maestro/02_settings_and_theme.yaml tests/maestro/03_qr_scanner_r8_check.yaml --test-output-dir maestro-artifacts
-            adb shell am force-stop dev.localinbox.app
-            adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT "https://example.com/ci-share" dev.localinbox.app/.MainActivity
-            sleep 3
-            adb logcat -d -v time > maestro-artifacts/r8_logcat.txt
-            if grep -E "(FATAL EXCEPTION|ClassNotFoundException|NoSuchMethodError|ForegroundServiceDidNotStartInTimeException|ANR in dev\.localinbox\.app)" maestro-artifacts/r8_logcat.txt | grep -E "(localinbox|barcodescanner|mlkit|tauri|FATAL|ANR)"; then
-              echo "R8 LOGCAT CRASH GATE FAILED"
-              exit 1
-            fi
-            echo "Two-APK in-place upgrade smoke (re-install check)"
-            adb install -r "$APK"
-            maestro test tests/maestro/smoke_test.yaml --test-output-dir maestro-artifacts/post-upgrade
+          script: bash /tmp/run-maestro.sh
 
       - name: Upload Maestro screenshots & reports
         if: always()
