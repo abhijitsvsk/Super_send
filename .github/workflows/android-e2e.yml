@@ -48,7 +48,9 @@ jobs:
           workspaces: ". -> target"
 
       - name: Set up Android SDK & NDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          log-accepted-android-sdk-licenses: false
 
       - name: Install Android NDK 28.2.13676358
         run: |
@@ -160,13 +162,21 @@ jobs:
         run: |
           cargo install tauri-driver --locked
           cargo install --git https://github.com/chippers/msedgedriver-tool
+          & "$HOME/.cargo/bin/tauri-driver.exe" --version
           & "$HOME/.cargo/bin/msedgedriver-tool.exe"
+          .\msedgedriver.exe --version
           $PWD.Path >> $env:GITHUB_PATH
 
       - name: Run Windows real WebView2 E2E (tauri-driver + WebdriverIO)
         run: |
           pnpm --dir tests/desktop-e2e install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm --dir tests/desktop-e2e test
+          $ec = $LASTEXITCODE
+          if ($ec -ne 0) {
+            Get-Process -Name "Super Send", "msedgedriver", "tauri-driver" -ErrorAction SilentlyContinue | Format-Table Id, ProcessName, StartTime -AutoSize
+            exit $ec
+          }
 
       - name: Upload Windows executable & installer
         uses: actions/upload-artifact@v4

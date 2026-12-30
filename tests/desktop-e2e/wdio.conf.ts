@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -15,7 +16,7 @@ export const config = {
   logLevel: "warn",
   bail: 0,
   waitforTimeout: 15000,
-  connectionRetryTimeout: 60000,
+  connectionRetryTimeout: 90000,
   connectionRetryCount: 2,
   framework: "mocha",
   reporters: ["spec"],
@@ -34,8 +35,21 @@ export const config = {
     timeout: 90000,
   },
   onPrepare: async () => {
-    const driverBin = path.join(os.homedir(), ".cargo", "bin", process.platform === "win32" ? "tauri-driver.exe" : "tauri-driver");
-    tauriDriver = spawn(driverBin, [], { stdio: ["ignore", "pipe", "pipe"] });
+    const driverBin = path.join(
+      os.homedir(),
+      ".cargo",
+      "bin",
+      process.platform === "win32" ? "tauri-driver.exe" : "tauri-driver",
+    );
+    const args = ["--port", "4444"];
+    if (process.platform === "win32") {
+      const localEdgeDriver = path.join(repoRoot, "msedgedriver.exe");
+      if (fs.existsSync(localEdgeDriver)) {
+        args.push("--native-driver", localEdgeDriver);
+      }
+    }
+    console.log(`[wdio] starting ${driverBin} ${args.join(" ")} for ${appBinary}`);
+    tauriDriver = spawn(driverBin, args, { stdio: "inherit" });
     await new Promise<void>((resolve) => setTimeout(resolve, 1500));
   },
   onComplete: () => {
