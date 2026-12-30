@@ -54,7 +54,7 @@ jobs:
 
       - name: Install Android NDK 28.2.13676358
         run: |
-          sdkmanager "ndk;28.2.13676358" "build-tools;37.0.0" "platforms;android-37"
+          sdkmanager "ndk;28.2.13676358" "build-tools;37.0.0" "platforms;android-37.0"
           echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
       - name: Install Linux deps for Tauri CLI
@@ -174,7 +174,25 @@ jobs:
           pnpm --dir tests/desktop-e2e test
           $ec = $LASTEXITCODE
           if ($ec -ne 0) {
-            Get-Process -Name "Super Send", "msedgedriver", "tauri-driver" -ErrorAction SilentlyContinue | Format-Table Id, ProcessName, StartTime -AutoSize
+            Write-Host "=== Active processes ==="
+            Get-Process -Name "Super Send", "msedgedriver", "tauri-driver", "msedgewebview2" -ErrorAction SilentlyContinue | Format-Table Id, ProcessName, StartTime -AutoSize
+            Write-Host "=== Verbose msedgedriver diagnostic ==="
+            $env:TAURI_WEBVIEW_AUTOMATION = "true"
+            $logPath = Join-Path $PWD "msedge-verbose.log"
+            $drv = Start-Process -FilePath (Join-Path $PWD "msedgedriver.exe") -ArgumentList "--port=9515", "--verbose", "--log-path=$logPath" -PassThru -NoNewWindow
+            Start-Sleep -Seconds 2
+            $appBin = (Join-Path $PWD "target\release\Super Send.exe").Replace("\", "\\")
+            $body = "{`"capabilities`":{`"alwaysMatch`":{`"browserName`":`"webview2`",`"ms:edgeChromium`":true,`"ms:edgeOptions`":{`"binary`":`"$appBin`",`"args`":[`"--no-tray`"]}}}}"
+            try {
+              Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:9515/session" -ContentType "application/json" -Body $body -TimeoutSec 25 | ConvertTo-Json -Depth 6
+            } catch {
+              Write-Host "Diagnostic session error: $($_.Exception.Message)"
+            }
+            Stop-Process -Id $drv.Id -Force -ErrorAction SilentlyContinue
+            Stop-Process -Name "Super Send" -Force -ErrorAction SilentlyContinue
+            if (Test-Path $logPath) { Get-Content $logPath -Tail 120 }
+            Write-Host "=== Recent Application errors ==="
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2; StartTime = (Get-Date).AddMinutes(-10) } -MaxEvents 10 -ErrorAction SilentlyContinue | Format-List TimeCreated, ProviderName, Message
             exit $ec
           }
 
