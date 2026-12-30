@@ -22,7 +22,7 @@ Encrypted peer-to-peer over direct QUIC (`BBR3`, `RelayMode::Disabled`). No clou
 
 <p>
   <a href="#why-i-built-it">Why</a> ·
-  <a href="#download--use">Download & Use</a> ·
+  <a href="#how-to-install--use-super-send">Install & Use</a> ·
   <a href="#features">Features</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#battery-safe-android-modes">Battery Safe</a> ·
@@ -58,38 +58,41 @@ Super Send treats each of your own devices as a normal 1-on-1 chat over your loc
 
 ---
 
-## Download & Use
+## How to Install & Use Super Send
 
-### 1. Download the app
+Send photos, files, and links between your phone and laptop over Wi-Fi. No internet, no login.
 
-| Platform | Where to get it | Status |
-|---|---|---|
-| **Windows (x64)** | Open the latest green run in [GitHub Actions](https://github.com/abhijitsvsk/Super_send/actions) and download `super-send-windows-x64` (`Super Send_1.0.0_x64-setup.exe`), or check [Releases](https://github.com/abhijitsvsk/Super_send/releases) once published. | Tested on real hardware |
-| **Android (ARM64)** | Download the signed release `.apk` from [Releases](https://github.com/abhijitsvsk/Super_send/releases) once published, or build your own locally with `.\scripts\release-android.ps1` (CI only builds an `x86_64` emulator APK). | Tested on real hardware |
-| **Fedora Linux (x64)** | Open the latest green run in [GitHub Actions](https://github.com/abhijitsvsk/Super_send/actions) and download `super-send-fedora-linux-x64` (`.rpm` or `.AppImage`). | CI build (untested on hardware) |
+### 1. Install the app
+- **Laptop (Windows):** Download `Super Send_1.0.0_x64-setup.exe` from the [Releases page](https://github.com/abhijitsvsk/Super_send/releases) and double-click it.
+  - If Windows pops up a warning, click **More info** → **Run anyway**.
+- **Phone (Android):** Download the `.apk` file from the [Releases page](https://github.com/abhijitsvsk/Super_send/releases) and tap it to install.
+  - If your phone asks, tap **Allow from this source** → **Install**.
 
-*Note: GitHub requires being signed in to download files from Actions artifacts.*
+*(Using Fedora Linux? Grab the `.rpm` or `.AppImage` file from the same page once uploaded.)*
 
-### 2. First-time setup (takes ~1 minute)
+### 2. Join the same Wi-Fi
+Connect your phone and laptop to the **same Wi-Fi**.
+No Wi-Fi? Turn on your **phone's hotspot** and connect your laptop to it.
 
-1. Connect both devices to the **same Wi-Fi** (or turn on your **phone's hotspot** and connect your laptop to it). No internet is needed.
-2. Open **Super Send**. On first launch, a skippable 3-step setup lets you:
-   - **Name this device** (how your other devices see it in chats).
-   - **Choose save folder** (optional; Android also has a button for **Allow Unrestricted Battery**).
-   - **Pair your first device.**
-3. **Pair once:**
-   - On device A, stay on **Show QR / Ticket**. *(You can also reopen this anytime via **Pair Device** in the sidebar.)*
-   - On device B, switch to **Scan / Paste Ticket**, tap **Scan QR Code** (or **Use Offline Camera Scanner**), and scan device A's screen. You can also copy and paste the `localinbox://pair/...` ticket manually.
-   - Confirm the **6-digit code** matches on both screens, and tap **Approve** if prompted. You only have to pair once.
+### 3. Pair once
+Open **Super Send** on both devices:
+1. Tap **Next** through the welcome screens (you can rename your device if you want).
+2. On your **laptop**, stay on **Show QR / Ticket** so you see the QR code.
+3. On your **phone**, tap **Scan / Paste Ticket** → **Scan QR Code**.
+4. Point your phone at the laptop screen.
+5. Make sure the **6-digit number** matches on both screens. Tap **Approve** if asked.
 
-### 3. Send & receive
+Done. You never have to pair them again.
 
-- **Messages & links:** pick the paired device chat and send normally. Use **Send Clipboard** to push copied text or files in one tap.
-- **Files & folders:** drag-and-drop on desktop, paste screenshots or files with `Ctrl+V`, pick a folder (auto-zipped), or share straight from Android's **Share** menu. Files wait in a staging bar until you press **Send**.
-- **Receiving:** nothing fills your storage automatically. Tap **Open** to view via a temporary 24-hour cache, or **Download** to save into your chosen folder.
-- **Updating Android later:** once paired, push a newer signed APK straight from your laptop over Wi-Fi inside Device Info (**Send Update to Phone**).
+### 4. Send & receive
+- **Send a file:** Pick it with the paperclip button (or drag it in on your laptop) and press **Send**.
+- **Send from your phone's gallery:** Open any photo → tap **Share** → pick **Super Send**.
+- **View a file:** Tap **Open** (it clears itself after 24 hours so it doesn't waste space).
+- **Save a file:** Tap **Download** to keep it forever.
 
-> **Devices not finding each other?** Make sure both are on the same Wi-Fi/hotspot and not on a guest network with client isolation. On Windows, run `.\scripts\add-firewall-rule.ps1` as Administrator (on Fedora, run `./scripts/add-firewalld-rule.sh`). You can also press **Sync** in the chat header or **Test Connection** inside Device Info.
+### Stuck?
+- Make sure both devices are on the **same Wi-Fi** (avoid public/college Wi-Fi).
+- Tap the **refresh button (↻)** at the top of the chat.
 
 ---
 
